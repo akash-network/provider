@@ -1,0 +1,37 @@
+---
+# Gateway-wide defaults. A tenant route's BackendTrafficPolicy replaces, rather than
+# merges with, any Gateway-level one, so the provider renders every route policy
+# complete; this policy only covers the client side.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: akash-client-defaults
+  namespace: akash-gateway
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: akash-gateway
+  timeout:
+    http:
+      streamIdleTimeout: 60s
+    tcp:
+      idleTimeout: 1h
+  # Match the request NGINX Gateway Fabric sent to tenant backends. NGF overwrites
+  # the forwarding headers, so a client cannot spoof them; Envoy passes them through.
+  headers:
+    withUnderscoresAction: DropHeader
+    earlyRequestHeaders:
+      set:
+        - name: X-Real-IP
+          value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+        - name: X-Forwarded-Host
+          value: "%REQ(:AUTHORITY)%"
+        # HTTP routes are only served on the port 80 listener.
+        - name: X-Forwarded-Port
+          value: "80"
+  # Pass the path through as the client sent it, as NGF does. Envoy still resolves
+  # dot segments ("/a/../b").
+  path:
+    escapedSlashesAction: KeepUnchanged
+    disableMergeSlashes: true
