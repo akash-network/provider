@@ -26,6 +26,8 @@ type Config struct {
 	Attributes               attrtypes.Attributes
 	MaxGroupVolumes          int
 	RPCQueryTimeout          time.Duration
+	RPCQueryMaxRetries       uint
+	RPCQueryRetryPeriod      time.Duration
 	CachedResultMaxAge       time.Duration
 	ReclamationWindow        *time.Duration
 	cluster.Config

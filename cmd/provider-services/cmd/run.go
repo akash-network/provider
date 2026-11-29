@@ -114,6 +114,8 @@ const (
 	FlagProviderConfig                   = "provider-config"
 	FlagCachedResultMaxAge               = "cached-result-max-age"
 	FlagRPCQueryTimeout                  = "rpc-query-timeout"
+	FlagRPCQueryMaxRetries               = "rpc-query-max-retries"
+	FlagRPCQueryRetryPeriod              = "rpc-query-retry-period"
 	FlagBidPriceIPScale                  = "bid-price-ip-scale"
 	FlagEnableIPOperator                 = "ip-operator"
 	FlagTxBroadcastTimeout               = "tx-broadcast-timeout"
@@ -519,6 +521,8 @@ func doRunCmd(ctx context.Context, cmd *cobra.Command, _ []string) error {
 	providerConfig := viper.GetString(FlagProviderConfig)
 	cachedResultMaxAge := viper.GetDuration(FlagCachedResultMaxAge)
 	rpcQueryTimeout := viper.GetDuration(FlagRPCQueryTimeout)
+	rpcQueryMaxRetries := viper.GetUint(FlagRPCQueryMaxRetries)
+	rpcQueryRetryPeriod := viper.GetDuration(FlagRPCQueryRetryPeriod)
 	enableIPOperator := viper.GetBool(FlagEnableIPOperator)
 	monitorMaxRetries := viper.GetUint(FlagMonitorMaxRetries)
 	monitorRetryPeriod := viper.GetDuration(FlagMonitorRetryPeriod)
@@ -736,6 +740,8 @@ func doRunCmd(ctx context.Context, cmd *cobra.Command, _ []string) error {
 	}
 	config.BidDeposit = bidDeposit
 	config.RPCQueryTimeout = rpcQueryTimeout
+	config.RPCQueryMaxRetries = rpcQueryMaxRetries
+	config.RPCQueryRetryPeriod = rpcQueryRetryPeriod
 	config.CachedResultMaxAge = cachedResultMaxAge
 
 	// This value can be nil, the operator is not mandatory
