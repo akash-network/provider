@@ -5,10 +5,10 @@ package integration
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"time"
 
 	sdktest "github.com/cosmos/cosmos-sdk/testutil"
-	"github.com/gyuho/linux-inspect/df"
 	"pkg.akt.dev/go/cli"
 	mtypes "pkg.akt.dev/go/node/market/v1"
 
@@ -93,7 +93,9 @@ func (s *E2EStorageClassRam) TestRAM() {
 
 	logged := make(map[string]struct{})
 
-	cmd := `df --all --sync --block-size=1024 --output=source,target,fstype,file,itotal,iavail,iused,ipcent,size,avail,used,pcent`
+	// POSIX df options only: the test image is Alpine, whose BusyBox df has no GNU
+	// options such as --output.
+	cmd := `df -k /dev/shm`
 	var out sdktest.BufferWriter
 	leaseShellCtx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
 	defer cancel()
@@ -128,18 +130,16 @@ func (s *E2EStorageClassRam) TestRAM() {
 		break
 	}
 
-	dfRes, err := df.Parse(out.String())
-	s.Require().NoError(err)
-
-	var found *df.Row
-
-	for i := range dfRes {
-		if dfRes[i].MountedOn == "/dev/shm" {
-			found = &dfRes[i]
+	// Filesystem  1K-blocks  Used  Available  Use%  Mounted on
+	var totalKiB string
+	for _, line := range strings.Split(out.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 6 && fields[len(fields)-1] == "/dev/shm" {
+			totalKiB = fields[1]
 			break
 		}
 	}
 
-	s.Require().NotNil(found)
-	s.Require().Equal(int64(65536), found.TotalBlocks)
+	s.Require().NotEmpty(totalKiB, "/dev/shm not in df output: %s", out.String())
+	s.Require().Equal("65536", totalKiB)
 }
