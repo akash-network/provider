@@ -102,8 +102,7 @@ func (s *E2EStorageClassRam) TestRAM() {
 	for {
 		select {
 		case <-leaseShellCtx.Done():
-			// s.T().Fatalf("context is done while trying to run lease-shell: %v", leaseShellCtx.Err())
-			return
+			s.T().Fatalf("context is done while trying to run lease-shell: %v", leaseShellCtx.Err())
 		default:
 		}
 		out, err = ptestutil.ExecLeaseShell(
@@ -125,7 +124,7 @@ func (s *E2EStorageClassRam) TestRAM() {
 			time.Sleep(2000 * time.Millisecond)
 			continue // Try again until the context times out
 		}
-		s.Require().NotNil(s.T(), out)
+		s.Require().NotNil(out)
 		break
 	}
 
