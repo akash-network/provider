@@ -2,7 +2,7 @@
 version: "2.0"
 services:
   web:
-    image: ghcr.io/ovrclk/e2e-test
+    image: ovrclk/e2e-test
     expose:
       - port: 8080
         as: 80
