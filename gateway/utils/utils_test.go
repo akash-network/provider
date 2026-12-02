@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"errors"
 	"math/big"
 	"net/http"
@@ -18,8 +19,10 @@ import (
 
 	ajwt "pkg.akt.dev/go/util/jwt"
 
+	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 
+	"github.com/akash-network/provider/tools/fromctx"
 	"github.com/akash-network/provider/utils/httperror"
 )
 
@@ -131,4 +134,27 @@ func mustCreateCertWithCN(t *testing.T, cn string) *x509.Certificate {
 	cert, err := x509.ParseCertificate(certDER)
 	require.NoError(t, err)
 	return cert
+}
+
+type nilKeyQuerier struct{}
+
+func (nilKeyQuerier) GetAccountPublicKey(context.Context, sdk.Address) (cryptotypes.PubKey, error) {
+	return nil, nil
+}
+
+// TestAuthProcess_NilPubKeyRejected asserts a token whose issuer has no public key
+// on chain is rejected as an invalid JWT instead of panicking in verification.
+func TestAuthProcess_NilPubKeyRejected(t *testing.T) {
+	iss := sdk.AccAddress(make([]byte, 20)).String()
+	enc := base64.RawURLEncoding.EncodeToString
+	token := enc([]byte(`{"alg":"ES256K","typ":"JWT"}`)) + "." +
+		enc([]byte(`{"iss":"`+iss+`","version":"v1","leases":{"access":"full"}}`)) + "." +
+		enc(make([]byte, 64))
+
+	ctx := context.WithValue(context.Background(), fromctx.CtxKeyAccountQuerier, nilKeyQuerier{})
+
+	require.NotPanics(t, func() {
+		_, err := AuthProcess(ctx, nil, token)
+		require.ErrorIs(t, err, httperror.ErrJWTInvalid)
+	})
 }

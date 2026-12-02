@@ -149,6 +149,12 @@ func AuthProcess(ctx context.Context, peerCerts []*x509.Certificate, token strin
 				return nil, err
 			}
 
+			// an account that exists on chain but never signed a transaction has no
+			// public key, so there is nothing to verify the token against
+			if pk == nil {
+				return nil, httperror.ErrJWTInvalid
+			}
+
 			return ajwt.NewVerifier(pk, iss), nil
 		}, jwt.WithValidMethods([]string{"ES256K", "ES256KADR36"}))
 

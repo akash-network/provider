@@ -15,10 +15,12 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
 
 	"cosmossdk.io/log"
 
 	sdkclient "github.com/cosmos/cosmos-sdk/client"
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkquery "github.com/cosmos/cosmos-sdk/types/query"
@@ -585,38 +587,21 @@ func (c *accountQuerier) accountQuerier() error {
 				requests = requests[1:]
 			}
 
-			var pubkey cryptotypes.PubKey
-			var err error
-
 			// could be a duplicate request
-			if pubkey, err = c.pstorage.GetAccountPublicKey(c.ctx, req.acc); err != nil {
-				var res *authtypes.QueryAccountResponse
-				res, err = c.qc.Query().Auth().Account(c.ctx, &authtypes.QueryAccountRequest{Address: req.acc.String()})
+			pubkey, err := c.pstorage.GetAccountPublicKey(c.ctx, req.acc)
+			if err != nil {
+				var retry bool
+				pubkey, retry, err = lookupAccountPubKey(c.ctx, c.qc.Query().Auth(), cctx.InterfaceRegistry, req.acc)
 				if err != nil {
 					c.log.Error("fetching account info", "err", err, "account", req.acc.String())
+				} else if aerr := c.pstorage.AddAccount(c.ctx, req.acc, pubkey); aerr != nil && !errors.Is(aerr, pconfig.ErrExists) {
+					// the pubkey is still returned to the caller
+					c.log.Error("unable to save account pubkey into storage", "owner", req.acc.String(), "err", aerr)
 				}
 
-				var acc sdk.AccountI
-				if err == nil {
-					err = cctx.InterfaceRegistry.UnpackAny(res.Account, &acc)
-					if err != nil {
-						c.log.Error("unpacking account info", "err", err, "account", req.acc.String())
-					}
-
-					if err == nil {
-						pubkey = acc.GetPubKey()
-
-						err = c.pstorage.AddAccount(c.ctx, acc.GetAddress(), acc.GetPubKey())
-						if err != nil && !errors.Is(err, pconfig.ErrExists) {
-							c.log.Error("unable to save account pubkey into storage", "owner", acc.GetAddress().String(), "err", err)
-
-							// reset the error as we have got the pubkey and need to pass it above if it was a user request
-							err = nil
-						}
-					}
-				}
-
-				if err != nil {
+				// a caller already gets the error; requeuing its request would send on
+				// its one-slot response channel again and block this loop once full
+				if retry && req.resp == nil {
 					if priority {
 						prioRequests = append(prioRequests, req)
 					} else {
@@ -635,6 +620,36 @@ func (c *accountQuerier) accountQuerier() error {
 			trySignal()
 		}
 	}
+}
+
+// errAccountNoPubKey means the account exists on chain but has no public key yet:
+// it has never signed a transaction.
+var errAccountNoPubKey = fmt.Errorf("account has no public key on chain: %w", os.ErrNotExist)
+
+type accountQueryClient interface {
+	Account(context.Context, *authtypes.QueryAccountRequest, ...grpc.CallOption) (*authtypes.QueryAccountResponse, error)
+}
+
+// lookupAccountPubKey fetches an account's public key from chain. retry reports
+// whether a failed lookup may succeed if tried again; an account with no public key
+// is reported as errAccountNoPubKey and not retried.
+func lookupAccountPubKey(ctx context.Context, qc accountQueryClient, registry codectypes.InterfaceRegistry, addr sdk.Address) (cryptotypes.PubKey, bool, error) {
+	res, err := qc.Account(ctx, &authtypes.QueryAccountRequest{Address: addr.String()})
+	if err != nil {
+		return nil, true, fmt.Errorf("fetching account: %w", err)
+	}
+
+	var acc sdk.AccountI
+	if err := registry.UnpackAny(res.Account, &acc); err != nil {
+		return nil, true, fmt.Errorf("unpacking account: %w", err)
+	}
+
+	pubkey := acc.GetPubKey()
+	if pubkey == nil {
+		return nil, false, errAccountNoPubKey
+	}
+
+	return pubkey, false, nil
 }
 
 func (c *accountQuerier) leasesQuerier() error {
