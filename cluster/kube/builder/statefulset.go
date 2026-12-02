@@ -92,6 +92,10 @@ func (b *statefulSet) Update(obj *appsv1.StatefulSet) (*appsv1.StatefulSet, erro
 	uobj.Spec.Template.Spec.RuntimeClassName = b.runtimeClass()
 	uobj.Spec.Template.Spec.AutomountServiceAccountToken = b.automountServiceAccountToken()
 	uobj.Spec.Template.Spec.ServiceAccountName = b.serviceAccountName()
+	// The API server fills the deprecated field from ServiceAccountName, and
+	// defaults an empty ServiceAccountName back from it. Clear it so it can't
+	// restore a removed service account; the API server refills it on write.
+	uobj.Spec.Template.Spec.DeprecatedServiceAccount = ""
 	uobj.Spec.Template.Spec.Containers = []corev1.Container{b.container()}
 	uobj.Spec.Template.Spec.ImagePullSecrets = b.secretsRefs
 	uobj.Spec.Template.Spec.Volumes = b.volumesObjs

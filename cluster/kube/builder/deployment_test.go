@@ -298,3 +298,38 @@ func TestSidecarResourceSubtraction(t *testing.T) {
 		})
 	}
 }
+
+// TestUpdateClearsServiceAccountWhenPermissionsRemoved asserts an update that drops
+// a service's permissions clears the deprecated serviceAccount field too. The API
+// server fills it in on create, and would otherwise default serviceAccountName back
+// to the deleted account.
+func TestUpdateClearsServiceAccountWhenPermissionsRemoved(t *testing.T) {
+	const sdlFile = "../../../testdata/sdl/permissions.yaml"
+	lid := testutil.LeaseID(t)
+	_, withPerms := testSetup(t, sdlFile, 0, lid)
+	_, withoutPerms := testSetup(t, sdlFile, 1, lid)
+
+	t.Run("deployment", func(t *testing.T) {
+		existing, err := NewDeployment(withPerms).Create()
+		require.NoError(t, err)
+		require.NotEmpty(t, existing.Spec.Template.Spec.ServiceAccountName)
+		existing.Spec.Template.Spec.DeprecatedServiceAccount = existing.Spec.Template.Spec.ServiceAccountName
+
+		updated, err := NewDeployment(withoutPerms).Update(existing)
+		require.NoError(t, err)
+		require.Empty(t, updated.Spec.Template.Spec.ServiceAccountName)
+		require.Empty(t, updated.Spec.Template.Spec.DeprecatedServiceAccount)
+	})
+
+	t.Run("statefulset", func(t *testing.T) {
+		existing, err := BuildStatefulSet(withPerms).Create()
+		require.NoError(t, err)
+		require.NotEmpty(t, existing.Spec.Template.Spec.ServiceAccountName)
+		existing.Spec.Template.Spec.DeprecatedServiceAccount = existing.Spec.Template.Spec.ServiceAccountName
+
+		updated, err := BuildStatefulSet(withoutPerms).Update(existing)
+		require.NoError(t, err)
+		require.Empty(t, updated.Spec.Template.Spec.ServiceAccountName)
+		require.Empty(t, updated.Spec.Template.Spec.DeprecatedServiceAccount)
+	})
+}
