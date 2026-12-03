@@ -97,16 +97,16 @@ func (_c *HostnameServiceClient_CanReserveHostnames_Call) RunAndReturn(run func(
 }
 
 // PrepareHostnamesForTransfer provides a mock function for the type HostnameServiceClient
-func (_mock *HostnameServiceClient) PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID v1.LeaseID) error {
-	ret := _mock.Called(ctx, hostnames, leaseID)
+func (_mock *HostnameServiceClient) PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID v1.LeaseID, sources map[string]v1.LeaseID) error {
+	ret := _mock.Called(ctx, hostnames, leaseID, sources)
 
 	if len(ret) == 0 {
 		panic("no return value specified for PrepareHostnamesForTransfer")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, v1.LeaseID) error); ok {
-		r0 = returnFunc(ctx, hostnames, leaseID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []string, v1.LeaseID, map[string]v1.LeaseID) error); ok {
+		r0 = returnFunc(ctx, hostnames, leaseID, sources)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -122,11 +122,12 @@ type HostnameServiceClient_PrepareHostnamesForTransfer_Call struct {
 //   - ctx context.Context
 //   - hostnames []string
 //   - leaseID v1.LeaseID
-func (_e *HostnameServiceClient_Expecter) PrepareHostnamesForTransfer(ctx interface{}, hostnames interface{}, leaseID interface{}) *HostnameServiceClient_PrepareHostnamesForTransfer_Call {
-	return &HostnameServiceClient_PrepareHostnamesForTransfer_Call{Call: _e.mock.On("PrepareHostnamesForTransfer", ctx, hostnames, leaseID)}
+//   - sources map[string]v1.LeaseID
+func (_e *HostnameServiceClient_Expecter) PrepareHostnamesForTransfer(ctx interface{}, hostnames interface{}, leaseID interface{}, sources interface{}) *HostnameServiceClient_PrepareHostnamesForTransfer_Call {
+	return &HostnameServiceClient_PrepareHostnamesForTransfer_Call{Call: _e.mock.On("PrepareHostnamesForTransfer", ctx, hostnames, leaseID, sources)}
 }
 
-func (_c *HostnameServiceClient_PrepareHostnamesForTransfer_Call) Run(run func(ctx context.Context, hostnames []string, leaseID v1.LeaseID)) *HostnameServiceClient_PrepareHostnamesForTransfer_Call {
+func (_c *HostnameServiceClient_PrepareHostnamesForTransfer_Call) Run(run func(ctx context.Context, hostnames []string, leaseID v1.LeaseID, sources map[string]v1.LeaseID)) *HostnameServiceClient_PrepareHostnamesForTransfer_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -140,10 +141,15 @@ func (_c *HostnameServiceClient_PrepareHostnamesForTransfer_Call) Run(run func(c
 		if args[2] != nil {
 			arg2 = args[2].(v1.LeaseID)
 		}
+		var arg3 map[string]v1.LeaseID
+		if args[3] != nil {
+			arg3 = args[3].(map[string]v1.LeaseID)
+		}
 		run(
 			arg0,
 			arg1,
 			arg2,
+			arg3,
 		)
 	})
 	return _c
@@ -154,7 +160,7 @@ func (_c *HostnameServiceClient_PrepareHostnamesForTransfer_Call) Return(err err
 	return _c
 }
 
-func (_c *HostnameServiceClient_PrepareHostnamesForTransfer_Call) RunAndReturn(run func(ctx context.Context, hostnames []string, leaseID v1.LeaseID) error) *HostnameServiceClient_PrepareHostnamesForTransfer_Call {
+func (_c *HostnameServiceClient_PrepareHostnamesForTransfer_Call) RunAndReturn(run func(ctx context.Context, hostnames []string, leaseID v1.LeaseID, sources map[string]v1.LeaseID) error) *HostnameServiceClient_PrepareHostnamesForTransfer_Call {
 	_c.Call.Return(run)
 	return _c
 }
