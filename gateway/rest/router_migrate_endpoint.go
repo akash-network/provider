@@ -7,12 +7,14 @@ import (
 
 	"cosmossdk.io/log"
 	dtypes "pkg.akt.dev/go/node/deployment/v1"
+	ajwt "pkg.akt.dev/go/util/jwt"
 
 	manifest "pkg.akt.dev/go/manifest/v2beta3"
 
 	"github.com/akash-network/provider/cluster"
 	clusterutil "github.com/akash-network/provider/cluster/util"
 	"github.com/akash-network/provider/pkg/apis/akash.network/v2beta2"
+	"github.com/akash-network/provider/utils/httperror"
 )
 
 type endpointMigrateRequestBody struct {
@@ -48,6 +50,15 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 		}
 
 		owner := requestOwner(req)
+		claims := requestClaims(req)
+		did := dtypes.DeploymentID{
+			Owner: owner.String(),
+			DSeq:  body.DestinationDSeq,
+		}
+		if !claims.AuthorizeDeploymentIDForPermissionScope(did, requestProvider(req), ajwt.PermissionScopeIPMigrate) {
+			DefaultErrorHandler(rw, req, httperror.ErrUnauthorized)
+			return
+		}
 		gid := dtypes.GroupID{Owner: owner.String(), DSeq: body.DestinationDSeq, GSeq: body.DestinationGSeq}
 
 		found, leaseID, mgroup, err := clusterService.FindActiveLease(req.Context(),
@@ -64,6 +75,10 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 		if !found {
 			log.Info("destination deployment does not exist", "gid", gid)
 			http.Error(rw, "destination deployment does not exist", http.StatusBadRequest)
+			return
+		}
+		if !claims.AuthorizeLeaseIDForPermissionScope(leaseID, ajwt.PermissionScopeIPMigrate) {
+			DefaultErrorHandler(rw, req, httperror.ErrUnauthorized)
 			return
 		}
 
@@ -84,7 +99,7 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 				}
 				endpointsInDestination[expose.IP] = struct{}{}
 
-				if _, isRequested := endpointsInDestination[expose.IP]; !isRequested {
+				if _, isRequested := neededEndpoints[expose.IP]; !isRequested {
 					continue
 				}
 
@@ -109,6 +124,46 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 				msg := fmt.Sprintf("the endpoint %q does not exist in the destination deployment", endpointName)
 				http.Error(rw, msg, http.StatusBadRequest)
 				return
+			}
+		}
+
+		if claims.Leases.Access == ajwt.AccessTypeGranular {
+			leases, err := client.LeaseIDs(req.Context())
+			if err != nil {
+				writeClusterError(rw, err)
+				return
+			}
+			authorized := make([]bool, len(servicesToMigrate))
+			for _, source := range leases {
+				if source.Owner != owner.String() {
+					continue
+				}
+				endpoints, err := client.GetDeclaredIPs(req.Context(), source)
+				if err != nil {
+					writeClusterError(rw, err)
+					return
+				}
+				for _, endpoint := range endpoints {
+					for i, serviceExpose := range servicesToMigrate {
+						if endpoint.SharingKey != clusterutil.MakeIPSharingKey(leaseID, serviceExpose.expose.IP) ||
+							endpoint.ExternalPort != uint32(serviceExpose.expose.DetermineExposedExternalPort()) ||
+							endpoint.Protocol != serviceExpose.proto.ToString() {
+							continue
+						}
+						sourceID, err := endpoint.LeaseID.FromCRD()
+						if err != nil || !claims.AuthorizeLeaseIDForPermissionScope(sourceID, ajwt.PermissionScopeIPMigrate) {
+							DefaultErrorHandler(rw, req, httperror.ErrUnauthorized)
+							return
+						}
+						authorized[i] = true
+					}
+				}
+			}
+			for _, allowed := range authorized {
+				if !allowed {
+					DefaultErrorHandler(rw, req, httperror.ErrUnauthorized)
+					return
+				}
 			}
 		}
 
