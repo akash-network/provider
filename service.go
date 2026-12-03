@@ -108,6 +108,8 @@ func NewService(ctx context.Context,
 		ManifestTimeout:                   cfg.ManifestTimeout,
 		BroadcastTimeout:                  cfg.BroadcastTimeout,
 		RPCQueryTimeout:                   cfg.RPCQueryTimeout,
+		RPCQueryMaxRetries:                cfg.RPCQueryMaxRetries,
+		RPCQueryRetryPeriod:               cfg.RPCQueryRetryPeriod,
 		CachedResultMaxAge:                cfg.CachedResultMaxAge,
 	}
 

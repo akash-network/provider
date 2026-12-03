@@ -979,3 +979,130 @@ type allowAllHostnames struct {
 func (allowAllHostnames) CanReserveHostnames([]string, sdktypes.Address) error {
 	return nil
 }
+
+// startFetchTestManager runs a manager with no manifest submitted, against scripted
+// deployment queries, so tests can call fetchData directly.
+func startFetchTestManager(
+	t *testing.T,
+	cfg ServiceConfig,
+	reads []scriptedRead,
+) (*manager, *scriptedDeployments) {
+	t.Helper()
+
+	fx := newVersionTestFixture(t)
+
+	provider := testutil.Provider(t)
+	deployments := &scriptedDeployments{fx: fx, reads: reads}
+	leases := activeLease{lease: mtypes.Lease{
+		ID: mtypes.LeaseID{
+			Owner:    fx.did.Owner,
+			DSeq:     fx.did.DSeq,
+			GSeq:     fx.groups[0].ID.GSeq,
+			OSeq:     1,
+			Provider: provider.Owner,
+		},
+		State: mtypes.LeaseActive,
+	}}
+
+	query := clientmocks.NewQueryClient(t)
+	query.EXPECT().Deployment().Return(deployments)
+	// leases are queried only once the deployment read succeeded
+	query.EXPECT().Market().Return(leases).Maybe()
+	client := clientmocks.NewClient(t)
+	client.EXPECT().Query().Return(query)
+
+	bus := pubsub.NewBus()
+	t.Cleanup(bus.Close)
+
+	svc := &service{
+		session:         session.New(testutil.Logger(t), client, &provider, -1),
+		bus:             bus,
+		lc:              lifecycle.New(),
+		managerch:       make(chan *manager, 1),
+		hostnameService: allowAllHostnames{},
+		config:          cfg,
+	}
+
+	m := newManager(svc, fx.did)
+
+	var once sync.Once
+	t.Cleanup(func() {
+		once.Do(func() {
+			m.stop()
+			<-svc.managerch
+		})
+	})
+
+	return m, deployments
+}
+
+// TestFetchDataRetriesFailedChainReads checks that a chain read failing on an unavailable
+// RPC node is retried until it succeeds, and that the read's error surfaces only once the
+// retries are exhausted. Without retries configured the read runs once, as before.
+func TestFetchDataRetriesFailedChainReads(t *testing.T) {
+	fx := newVersionTestFixture(t)
+	errRPC := errors.New("rpc node unavailable")
+
+	tests := []struct {
+		name      string
+		reads     []scriptedRead
+		maxRetry  uint
+		wantCalls int32
+		wantErr   error
+		wantHash  []byte
+	}{
+		{
+			name:      "without retries one failed read answers the error",
+			reads:     []scriptedRead{{err: errRPC}, {hash: fx.currentHash, height: 10}},
+			maxRetry:  0,
+			wantCalls: 1,
+			wantErr:   errRPC,
+		},
+		{
+			name: "retries a failed read until the node answers",
+			reads: []scriptedRead{
+				{err: errRPC},
+				{err: errRPC},
+				{hash: fx.currentHash, height: 10},
+			},
+			maxRetry:  3,
+			wantCalls: 3,
+			wantHash:  fx.currentHash,
+		},
+		{
+			name: "surfaces the error once the retries are exhausted",
+			reads: []scriptedRead{
+				{err: errRPC},
+				{err: errRPC},
+			},
+			maxRetry:  1,
+			wantCalls: 2,
+			wantErr:   errRPC,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, deployments := startFetchTestManager(t, ServiceConfig{
+				RPCQueryTimeout:     time.Minute,
+				RPCQueryMaxRetries:  tt.maxRetry,
+				RPCQueryRetryPeriod: time.Millisecond,
+			}, tt.reads)
+
+			select {
+			case res := <-m.fetchData(context.Background()):
+				if tt.wantErr != nil {
+					require.ErrorIs(t, res.Error(), tt.wantErr)
+					break
+				}
+				require.NoError(t, res.Error())
+				result := res.Value().(manifestManagerFetchDataResult)
+				require.Equal(t, tt.wantHash, result.deployment.Deployment.Hash)
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "fetchData did not answer")
+			}
+
+			require.Equal(t, tt.wantCalls, deployments.calls.Load())
+		})
+	}
+}
