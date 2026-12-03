@@ -26,8 +26,9 @@ const (
 
 var (
 	// ErrInsufficientCapacity is the new error when capacity is insufficient
-	ErrInsufficientCapacity  = errors.New("insufficient capacity")
-	ErrGroupResourceMismatch = errors.New("group resource mismatch")
+	ErrInsufficientCapacity   = errors.New("insufficient capacity")
+	ErrGroupResourceMismatch  = errors.New("group resource mismatch")
+	ErrMigrationSourceChanged = errors.New("migration source changed; retry the request")
 	// ErrInvalidInterconnectGroup rejects bids whose interconnect group
 	// label could never be applied to a pod: the group name is stamped
 	// verbatim as a Kubernetes label value (and anti-affinity selector),
@@ -287,7 +288,7 @@ type HostnameServiceClient interface {
 	ReserveHostnames(ctx context.Context, hostnames []string, leaseID mtypes.LeaseID) ([]string, error)
 	ReleaseHostnames(leaseID mtypes.LeaseID) error
 	CanReserveHostnames(hostnames []string, ownerAddr sdktypes.Address) error
-	PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID mtypes.LeaseID) error
+	PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID mtypes.LeaseID, sources map[string]mtypes.LeaseID) error
 }
 
 // FilterGPUInterface ensures interface values are always lower case

@@ -105,7 +105,7 @@ type Service interface {
 	Ready() <-chan struct{}
 	Done() <-chan struct{}
 	HostnameService() ctypes.HostnameServiceClient
-	TransferHostname(ctx context.Context, leaseID mtypes.LeaseID, hostname string, serviceName string, externalPort uint32) error
+	TransferHostname(ctx context.Context, leaseID mtypes.LeaseID, hostname string, serviceName string, externalPort uint32, source *mtypes.LeaseID) error
 }
 
 // NewService returns new Service instance
@@ -243,8 +243,8 @@ func (s *service) HostnameService() ctypes.HostnameServiceClient {
 	return s.hostnames
 }
 
-func (s *service) TransferHostname(ctx context.Context, leaseID mtypes.LeaseID, hostname string, serviceName string, externalPort uint32) error {
-	return s.client.DeclareHostname(ctx, leaseID, hostname, serviceName, externalPort)
+func (s *service) TransferHostname(ctx context.Context, leaseID mtypes.LeaseID, hostname string, serviceName string, externalPort uint32, source *mtypes.LeaseID) error {
+	return s.client.DeclareHostname(ctx, leaseID, hostname, serviceName, externalPort, source)
 }
 
 func (s *service) Status(ctx context.Context) (*apclient.ClusterStatus, error) {

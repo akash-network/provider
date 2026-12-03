@@ -167,16 +167,16 @@ func (_c *Client_ConnectHostnameToDeployment_Call) RunAndReturn(run func(ctx con
 }
 
 // DeclareHostname provides a mock function for the type Client
-func (_mock *Client) DeclareHostname(ctx context.Context, lID v1.LeaseID, host string, serviceName string, externalPort uint32) error {
-	ret := _mock.Called(ctx, lID, host, serviceName, externalPort)
+func (_mock *Client) DeclareHostname(ctx context.Context, lID v1.LeaseID, host string, serviceName string, externalPort uint32, source *v1.LeaseID) error {
+	ret := _mock.Called(ctx, lID, host, serviceName, externalPort, source)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DeclareHostname")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, string, uint32) error); ok {
-		r0 = returnFunc(ctx, lID, host, serviceName, externalPort)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, string, uint32, *v1.LeaseID) error); ok {
+		r0 = returnFunc(ctx, lID, host, serviceName, externalPort, source)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -194,11 +194,12 @@ type Client_DeclareHostname_Call struct {
 //   - host string
 //   - serviceName string
 //   - externalPort uint32
-func (_e *Client_Expecter) DeclareHostname(ctx interface{}, lID interface{}, host interface{}, serviceName interface{}, externalPort interface{}) *Client_DeclareHostname_Call {
-	return &Client_DeclareHostname_Call{Call: _e.mock.On("DeclareHostname", ctx, lID, host, serviceName, externalPort)}
+//   - source *v1.LeaseID
+func (_e *Client_Expecter) DeclareHostname(ctx interface{}, lID interface{}, host interface{}, serviceName interface{}, externalPort interface{}, source interface{}) *Client_DeclareHostname_Call {
+	return &Client_DeclareHostname_Call{Call: _e.mock.On("DeclareHostname", ctx, lID, host, serviceName, externalPort, source)}
 }
 
-func (_c *Client_DeclareHostname_Call) Run(run func(ctx context.Context, lID v1.LeaseID, host string, serviceName string, externalPort uint32)) *Client_DeclareHostname_Call {
+func (_c *Client_DeclareHostname_Call) Run(run func(ctx context.Context, lID v1.LeaseID, host string, serviceName string, externalPort uint32, source *v1.LeaseID)) *Client_DeclareHostname_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -220,12 +221,17 @@ func (_c *Client_DeclareHostname_Call) Run(run func(ctx context.Context, lID v1.
 		if args[4] != nil {
 			arg4 = args[4].(uint32)
 		}
+		var arg5 *v1.LeaseID
+		if args[5] != nil {
+			arg5 = args[5].(*v1.LeaseID)
+		}
 		run(
 			arg0,
 			arg1,
 			arg2,
 			arg3,
 			arg4,
+			arg5,
 		)
 	})
 	return _c
@@ -236,22 +242,22 @@ func (_c *Client_DeclareHostname_Call) Return(err error) *Client_DeclareHostname
 	return _c
 }
 
-func (_c *Client_DeclareHostname_Call) RunAndReturn(run func(ctx context.Context, lID v1.LeaseID, host string, serviceName string, externalPort uint32) error) *Client_DeclareHostname_Call {
+func (_c *Client_DeclareHostname_Call) RunAndReturn(run func(ctx context.Context, lID v1.LeaseID, host string, serviceName string, externalPort uint32, source *v1.LeaseID) error) *Client_DeclareHostname_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // DeclareIP provides a mock function for the type Client
-func (_mock *Client) DeclareIP(ctx context.Context, lID v1.LeaseID, serviceName string, port uint32, externalPort uint32, proto v2beta3.ServiceProtocol, sharingKey string, overwrite bool) error {
-	ret := _mock.Called(ctx, lID, serviceName, port, externalPort, proto, sharingKey, overwrite)
+func (_mock *Client) DeclareIP(ctx context.Context, lID v1.LeaseID, serviceName string, port uint32, externalPort uint32, proto v2beta3.ServiceProtocol, sharingKey string, overwrite bool, source *v1.LeaseID) error {
+	ret := _mock.Called(ctx, lID, serviceName, port, externalPort, proto, sharingKey, overwrite, source)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DeclareIP")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, uint32, uint32, v2beta3.ServiceProtocol, string, bool) error); ok {
-		r0 = returnFunc(ctx, lID, serviceName, port, externalPort, proto, sharingKey, overwrite)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, uint32, uint32, v2beta3.ServiceProtocol, string, bool, *v1.LeaseID) error); ok {
+		r0 = returnFunc(ctx, lID, serviceName, port, externalPort, proto, sharingKey, overwrite, source)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -272,11 +278,12 @@ type Client_DeclareIP_Call struct {
 //   - proto v2beta3.ServiceProtocol
 //   - sharingKey string
 //   - overwrite bool
-func (_e *Client_Expecter) DeclareIP(ctx interface{}, lID interface{}, serviceName interface{}, port interface{}, externalPort interface{}, proto interface{}, sharingKey interface{}, overwrite interface{}) *Client_DeclareIP_Call {
-	return &Client_DeclareIP_Call{Call: _e.mock.On("DeclareIP", ctx, lID, serviceName, port, externalPort, proto, sharingKey, overwrite)}
+//   - source *v1.LeaseID
+func (_e *Client_Expecter) DeclareIP(ctx interface{}, lID interface{}, serviceName interface{}, port interface{}, externalPort interface{}, proto interface{}, sharingKey interface{}, overwrite interface{}, source interface{}) *Client_DeclareIP_Call {
+	return &Client_DeclareIP_Call{Call: _e.mock.On("DeclareIP", ctx, lID, serviceName, port, externalPort, proto, sharingKey, overwrite, source)}
 }
 
-func (_c *Client_DeclareIP_Call) Run(run func(ctx context.Context, lID v1.LeaseID, serviceName string, port uint32, externalPort uint32, proto v2beta3.ServiceProtocol, sharingKey string, overwrite bool)) *Client_DeclareIP_Call {
+func (_c *Client_DeclareIP_Call) Run(run func(ctx context.Context, lID v1.LeaseID, serviceName string, port uint32, externalPort uint32, proto v2beta3.ServiceProtocol, sharingKey string, overwrite bool, source *v1.LeaseID)) *Client_DeclareIP_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -310,6 +317,10 @@ func (_c *Client_DeclareIP_Call) Run(run func(ctx context.Context, lID v1.LeaseI
 		if args[7] != nil {
 			arg7 = args[7].(bool)
 		}
+		var arg8 *v1.LeaseID
+		if args[8] != nil {
+			arg8 = args[8].(*v1.LeaseID)
+		}
 		run(
 			arg0,
 			arg1,
@@ -319,6 +330,7 @@ func (_c *Client_DeclareIP_Call) Run(run func(ctx context.Context, lID v1.LeaseI
 			arg5,
 			arg6,
 			arg7,
+			arg8,
 		)
 	})
 	return _c
@@ -329,7 +341,7 @@ func (_c *Client_DeclareIP_Call) Return(err error) *Client_DeclareIP_Call {
 	return _c
 }
 
-func (_c *Client_DeclareIP_Call) RunAndReturn(run func(ctx context.Context, lID v1.LeaseID, serviceName string, port uint32, externalPort uint32, proto v2beta3.ServiceProtocol, sharingKey string, overwrite bool) error) *Client_DeclareIP_Call {
+func (_c *Client_DeclareIP_Call) RunAndReturn(run func(ctx context.Context, lID v1.LeaseID, serviceName string, port uint32, externalPort uint32, proto v2beta3.ServiceProtocol, sharingKey string, overwrite bool, source *v1.LeaseID) error) *Client_DeclareIP_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -45,7 +45,9 @@ func scopedJWTRequest(t *testing.T, test *routerTest, method, path string, body 
 	require.NoError(t, err)
 	data, err := json.Marshal(body)
 	require.NoError(t, err)
-	req, err := http.NewRequestWithContext(context.Background(), method, test.host.String()+path, bytes.NewReader(data))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, test.host.String()+path, bytes.NewReader(data))
 	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", contentTypeJSON)
@@ -391,19 +393,25 @@ func TestMigrationJWTScopes(t *testing.T) {
 								}
 							}
 						}
+						var expectedSource *mtypes.LeaseID
+						var expectedSources map[string]mtypes.LeaseID
+						if tc.access == ajwt.AccessTypeGranular {
+							expectedSource = &source
+							expectedSources = map[string]mtypes.LeaseID{"app.example.com": source}
+						}
 						if tc.status == http.StatusOK {
 							if endpoint.name == "hostname" {
-								test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{"app.example.com"}, destination).Return(nil).Once()
-								test.clusterService.On("TransferHostname", mock.Anything, destination, "app.example.com", "web", uint32(80)).Return(nil).Once()
+								test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{"app.example.com"}, destination, expectedSources).Return(nil).Once()
+								test.clusterService.On("TransferHostname", mock.Anything, destination, "app.example.com", "web", uint32(80), expectedSource).Return(nil).Once()
 							} else {
-								test.pcclient.On("DeclareIP", mock.Anything, destination, "web", uint32(80), uint32(80), mock.Anything, clusterutil.MakeIPSharingKey(destination, "primary"), true).Return(nil).Once()
+								test.pcclient.On("DeclareIP", mock.Anything, destination, "web", uint32(80), uint32(80), mock.Anything, clusterutil.MakeIPSharingKey(destination, "primary"), true, expectedSource).Return(nil).Once()
 							}
 						} else if endpoint.name == "hostname" {
-							test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{"app.example.com"}, destination).Return(nil).Maybe()
-							test.clusterService.On("TransferHostname", mock.Anything, destination, "app.example.com", "web", uint32(80)).Return(nil).Maybe()
+							test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{"app.example.com"}, destination, mock.Anything).Return(nil).Maybe()
+							test.clusterService.On("TransferHostname", mock.Anything, destination, "app.example.com", "web", uint32(80), mock.Anything).Return(nil).Maybe()
 						} else {
-							test.pcclient.On("DeclareIP", mock.Anything, destination, "web", uint32(80), uint32(80), mock.Anything, clusterutil.MakeIPSharingKey(destination, "primary"), true).Return(nil).Maybe()
-							test.pcclient.On("DeclareIP", mock.Anything, destination, "web", uint32(81), uint32(81), mock.Anything, clusterutil.MakeIPSharingKey(destination, "unrequested"), true).Return(nil).Maybe()
+							test.pcclient.On("DeclareIP", mock.Anything, destination, "web", uint32(80), uint32(80), mock.Anything, clusterutil.MakeIPSharingKey(destination, "primary"), true, mock.Anything).Return(nil).Maybe()
+							test.pcclient.On("DeclareIP", mock.Anything, destination, "web", uint32(81), uint32(81), mock.Anything, clusterutil.MakeIPSharingKey(destination, "unrequested"), true, mock.Anything).Return(nil).Maybe()
 						}
 						body := map[string]interface{}{
 							"destination_dseq": 20,
@@ -419,9 +427,9 @@ func TestMigrationJWTScopes(t *testing.T) {
 							test.clusterService.AssertNotCalled(t, "FindActiveLease", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 						}
 						if tc.status != http.StatusOK {
-							test.hostnameClient.AssertNotCalled(t, "PrepareHostnamesForTransfer", mock.Anything, mock.Anything, mock.Anything)
-							test.clusterService.AssertNotCalled(t, "TransferHostname", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-							test.pcclient.AssertNotCalled(t, "DeclareIP", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+							test.hostnameClient.AssertNotCalled(t, "PrepareHostnamesForTransfer", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+							test.clusterService.AssertNotCalled(t, "TransferHostname", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+							test.pcclient.AssertNotCalled(t, "DeclareIP", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 						}
 						test.clusterService.AssertExpectations(t)
 						test.hostnameClient.AssertExpectations(t)

@@ -10,6 +10,7 @@ import (
 
 	"cosmossdk.io/log"
 	dtypes "pkg.akt.dev/go/node/deployment/v1"
+	mtypes "pkg.akt.dev/go/node/market/v1"
 	ajwt "pkg.akt.dev/go/util/jwt"
 
 	"github.com/akash-network/provider/cluster"
@@ -104,7 +105,9 @@ func migrateHandler(log log.Logger, hostnameService clustertypes.HostnameService
 			}
 		}
 
+		var sources map[string]mtypes.LeaseID
 		if claims.Leases.Access == ajwt.AccessTypeGranular {
+			sources = make(map[string]mtypes.LeaseID, len(body.HostnamesToMigrate))
 			hostnames, err := client.AllHostnames(req.Context())
 			if err != nil {
 				writeClusterError(rw, err)
@@ -115,11 +118,14 @@ func migrateHandler(log log.Logger, hostnameService clustertypes.HostnameService
 				pending[hostname] = struct{}{}
 			}
 			for _, hostname := range hostnames {
-				if slices.Contains(body.HostnamesToMigrate, hostname.Hostname) &&
-					!claims.AuthorizeLeaseIDForPermissionScope(hostname.ID, ajwt.PermissionScopeHostnameMigrate) {
+				if !slices.Contains(body.HostnamesToMigrate, hostname.Hostname) {
+					continue
+				}
+				if !claims.AuthorizeLeaseIDForPermissionScope(hostname.ID, ajwt.PermissionScopeHostnameMigrate) {
 					DefaultErrorHandler(rw, req, httperror.ErrUnauthorized)
 					return
 				}
+				sources[hostname.Hostname] = hostname.ID
 				delete(pending, hostname.Hostname)
 			}
 			if len(pending) != 0 {
@@ -130,7 +136,7 @@ func migrateHandler(log log.Logger, hostnameService clustertypes.HostnameService
 
 		// Authorize the entire batch before changing hostname reservations.
 		log.Debug("preparing migration of hostnames", "count", len(body.HostnamesToMigrate))
-		if err = hostnameService.PrepareHostnamesForTransfer(req.Context(), body.HostnamesToMigrate, leaseID); err != nil {
+		if err = hostnameService.PrepareHostnamesForTransfer(req.Context(), body.HostnamesToMigrate, leaseID, sources); err != nil {
 			if errors.Is(err, cluster.ErrHostnameNotAllowed) {
 				log.Info("hostname not allowed", "err", err)
 				http.Error(rw, err.Error(), http.StatusBadRequest)
@@ -138,7 +144,7 @@ func migrateHandler(log log.Logger, hostnameService clustertypes.HostnameService
 			}
 
 			log.Error("failed preparing hostnames for transfer", "err", err)
-			rw.WriteHeader(http.StatusInternalServerError)
+			writeClusterError(rw, err)
 			return
 		}
 
@@ -149,14 +155,18 @@ func migrateHandler(log log.Logger, hostnameService clustertypes.HostnameService
 		for _, hostname := range body.HostnamesToMigrate {
 			serviceName := hostnameToServiceName[hostname]
 			externalPort := hostnameToExternalPort[hostname]
-			err = clusterService.TransferHostname(req.Context(), leaseID, hostname, serviceName, externalPort)
+			var source *mtypes.LeaseID
+			if id, ok := sources[hostname]; ok {
+				source = &id
+			}
+			err = clusterService.TransferHostname(req.Context(), leaseID, hostname, serviceName, externalPort, source)
 			if err != nil {
 				log.Error("failed starting transfer of hostnames", "err", err)
 				// This errors halts the transfer and returns immediately to the client.
 				// If the error is transient the client can fix this by just submitting the same request again
 				msg := &strings.Builder{}
 				_, _ = fmt.Fprintf(msg, "failed transferring %q: %s", hostname, err.Error())
-				http.Error(rw, msg.String(), http.StatusInternalServerError)
+				http.Error(rw, msg.String(), httperror.StatusCodeFrom(clusterErrorToHTTP(err)))
 				return
 			}
 		}

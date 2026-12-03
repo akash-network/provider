@@ -509,16 +509,16 @@ func (_c *Service_StatusV1_Call) RunAndReturn(run func(context1 context.Context)
 }
 
 // TransferHostname provides a mock function for the type Service
-func (_mock *Service) TransferHostname(ctx context.Context, leaseID v1.LeaseID, hostname string, serviceName string, externalPort uint32) error {
-	ret := _mock.Called(ctx, leaseID, hostname, serviceName, externalPort)
+func (_mock *Service) TransferHostname(ctx context.Context, leaseID v1.LeaseID, hostname string, serviceName string, externalPort uint32, source *v1.LeaseID) error {
+	ret := _mock.Called(ctx, leaseID, hostname, serviceName, externalPort, source)
 
 	if len(ret) == 0 {
 		panic("no return value specified for TransferHostname")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, string, uint32) error); ok {
-		r0 = returnFunc(ctx, leaseID, hostname, serviceName, externalPort)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, string, uint32, *v1.LeaseID) error); ok {
+		r0 = returnFunc(ctx, leaseID, hostname, serviceName, externalPort, source)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -536,11 +536,12 @@ type Service_TransferHostname_Call struct {
 //   - hostname string
 //   - serviceName string
 //   - externalPort uint32
-func (_e *Service_Expecter) TransferHostname(ctx interface{}, leaseID interface{}, hostname interface{}, serviceName interface{}, externalPort interface{}) *Service_TransferHostname_Call {
-	return &Service_TransferHostname_Call{Call: _e.mock.On("TransferHostname", ctx, leaseID, hostname, serviceName, externalPort)}
+//   - source *v1.LeaseID
+func (_e *Service_Expecter) TransferHostname(ctx interface{}, leaseID interface{}, hostname interface{}, serviceName interface{}, externalPort interface{}, source interface{}) *Service_TransferHostname_Call {
+	return &Service_TransferHostname_Call{Call: _e.mock.On("TransferHostname", ctx, leaseID, hostname, serviceName, externalPort, source)}
 }
 
-func (_c *Service_TransferHostname_Call) Run(run func(ctx context.Context, leaseID v1.LeaseID, hostname string, serviceName string, externalPort uint32)) *Service_TransferHostname_Call {
+func (_c *Service_TransferHostname_Call) Run(run func(ctx context.Context, leaseID v1.LeaseID, hostname string, serviceName string, externalPort uint32, source *v1.LeaseID)) *Service_TransferHostname_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -562,12 +563,17 @@ func (_c *Service_TransferHostname_Call) Run(run func(ctx context.Context, lease
 		if args[4] != nil {
 			arg4 = args[4].(uint32)
 		}
+		var arg5 *v1.LeaseID
+		if args[5] != nil {
+			arg5 = args[5].(*v1.LeaseID)
+		}
 		run(
 			arg0,
 			arg1,
 			arg2,
 			arg3,
 			arg4,
+			arg5,
 		)
 	})
 	return _c
@@ -578,7 +584,7 @@ func (_c *Service_TransferHostname_Call) Return(err error) *Service_TransferHost
 	return _c
 }
 
-func (_c *Service_TransferHostname_Call) RunAndReturn(run func(ctx context.Context, leaseID v1.LeaseID, hostname string, serviceName string, externalPort uint32) error) *Service_TransferHostname_Call {
+func (_c *Service_TransferHostname_Call) RunAndReturn(run func(ctx context.Context, leaseID v1.LeaseID, hostname string, serviceName string, externalPort uint32, source *v1.LeaseID) error) *Service_TransferHostname_Call {
 	_c.Call.Return(run)
 	return _c
 }

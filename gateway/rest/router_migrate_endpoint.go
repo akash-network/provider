@@ -7,6 +7,7 @@ import (
 
 	"cosmossdk.io/log"
 	dtypes "pkg.akt.dev/go/node/deployment/v1"
+	mtypes "pkg.akt.dev/go/node/market/v1"
 	ajwt "pkg.akt.dev/go/util/jwt"
 
 	manifest "pkg.akt.dev/go/manifest/v2beta3"
@@ -127,13 +128,13 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 			}
 		}
 
+		sources := make([]*mtypes.LeaseID, len(servicesToMigrate))
 		if claims.Leases.Access == ajwt.AccessTypeGranular {
 			leases, err := client.LeaseIDs(req.Context())
 			if err != nil {
 				writeClusterError(rw, err)
 				return
 			}
-			authorized := make([]bool, len(servicesToMigrate))
 			for _, source := range leases {
 				if source.Owner != owner.String() {
 					continue
@@ -146,8 +147,7 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 				for _, endpoint := range endpoints {
 					for i, serviceExpose := range servicesToMigrate {
 						if endpoint.SharingKey != clusterutil.MakeIPSharingKey(leaseID, serviceExpose.expose.IP) ||
-							endpoint.ExternalPort != uint32(serviceExpose.expose.DetermineExposedExternalPort()) ||
-							endpoint.Protocol != serviceExpose.proto.ToString() {
+							endpoint.ExternalPort != uint32(serviceExpose.expose.DetermineExposedExternalPort()) {
 							continue
 						}
 						sourceID, err := endpoint.LeaseID.FromCRD()
@@ -155,19 +155,21 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 							DefaultErrorHandler(rw, req, httperror.ErrUnauthorized)
 							return
 						}
-						authorized[i] = true
+						if endpoint.Protocol == serviceExpose.proto.ToString() {
+							sources[i] = &sourceID
+						}
 					}
 				}
 			}
-			for _, allowed := range authorized {
-				if !allowed {
+			for _, source := range sources {
+				if source == nil {
 					DefaultErrorHandler(rw, req, httperror.ErrUnauthorized)
 					return
 				}
 			}
 		}
 
-		for _, serviceExpose := range servicesToMigrate {
+		for i, serviceExpose := range servicesToMigrate {
 			externalPort := serviceExpose.expose.DetermineExposedExternalPort()
 			sharingKey := clusterutil.MakeIPSharingKey(leaseID, serviceExpose.expose.IP)
 			err = client.DeclareIP(req.Context(),
@@ -177,7 +179,8 @@ func migrateEndpointHandler(log log.Logger, clusterService cluster.Service, clie
 				uint32(externalPort),
 				serviceExpose.proto,
 				sharingKey,
-				true)
+				true,
+				sources[i])
 
 			if err != nil {
 				log.Error("could not re-declare IP as part of endpoint migration", "err", err)

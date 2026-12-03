@@ -205,7 +205,7 @@ func TestPrepareHostnamesForTransfer(t *testing.T) {
 
 	secondLeaseID := testutil.LeaseID(t)
 	secondLeaseID.Owner = leaseID.Owner // Same owner, different leases
-	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"kittens.org"}, secondLeaseID)
+	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"kittens.org"}, secondLeaseID, nil)
 	require.NoError(t, err)
 }
 
@@ -218,7 +218,7 @@ func TestPrepareHostnamesForTransferSameLease(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result, 0)
 
-	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"kittens.org"}, leaseID) // Same lease
+	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"kittens.org"}, leaseID, nil) // Same lease
 	require.NoError(t, err)
 }
 
@@ -232,7 +232,7 @@ func TestPrepareHostnamesForTransferDifferentOwner(t *testing.T) {
 	require.Len(t, result, 0)
 
 	secondLeaseID := testutil.LeaseID(t) // Different owner
-	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"kittens.org"}, secondLeaseID)
+	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"kittens.org"}, secondLeaseID, nil)
 	require.Error(t, err)
 	require.Regexp(t, `^.*host "kittens.org" in use.*$`, err)
 }
@@ -247,7 +247,7 @@ func TestPrepareHostnamesForTransferNotReserved(t *testing.T) {
 	require.Len(t, result, 0)
 
 	secondLeaseID := testutil.LeaseID(t)
-	secondLeaseID.Owner = leaseID.Owner                                                     // Same owner, different leases
-	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"pets.com"}, secondLeaseID) // unreserved hostname
+	secondLeaseID.Owner = leaseID.Owner                                                          // Same owner, different leases
+	err = s.service.PrepareHostnamesForTransfer(s.ctx, []string{"pets.com"}, secondLeaseID, nil) // unreserved hostname
 	require.NoError(t, err)
 }
