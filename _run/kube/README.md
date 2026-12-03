@@ -328,7 +328,8 @@ Envoy can't express every nginx option, so on Envoy Gateway:
   of the two. Lowering only `read_timeout` doesn't make slow responses fail sooner.
 - `next_timeout` isn't applied: Envoy has no time limit across retries.
 - Retries that can fire after the backend received a request apply to idempotent methods
-  only, unless `next_cases` includes `non_idempotent`.
+  only. The SDL has no `non_idempotent` case, so a `POST` the backend already received is
+  never retried.
 - `next_tries` is capped at 10 attempts.
 - The `timeout` and `invalid_header` cases have no Envoy retry trigger and are ignored, so
   `next_cases: [timeout]` renders no retries.
