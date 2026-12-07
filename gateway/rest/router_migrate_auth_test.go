@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	mtypes "pkg.akt.dev/go/node/market/v1"
 	ajwt "pkg.akt.dev/go/util/jwt"
 
+	clustertypes "github.com/akash-network/provider/cluster/types/v1beta3"
 	chostname "github.com/akash-network/provider/cluster/types/v1beta3/clients/hostname"
 	clusterutil "github.com/akash-network/provider/cluster/util"
 	crd "github.com/akash-network/provider/pkg/apis/akash.network/v2beta2"
@@ -465,6 +467,102 @@ func TestServiceStatusJWTRequiresStatusScope(t *testing.T) {
 				if scope != ajwt.PermissionScopeStatus {
 					test.pcclient.AssertNotCalled(t, "ServiceStatus", mock.Anything, mock.Anything, mock.Anything)
 				}
+				test.pcclient.AssertExpectations(t)
+			})
+		})
+	}
+}
+
+func TestHostnameMigrationJWTTransfersDuplicatesOnce(t *testing.T) {
+	for _, hostnames := range [][]string{
+		{"app.example.com", "app.example.com", "second.example.com"},
+		{"app.example.com", "second.example.com", "app.example.com"},
+	} {
+		t.Run(strings.Join(hostnames, ","), func(t *testing.T) {
+			runRouterTest(t, []routerTestAuth{routerTestAuthJWT}, func(test *routerTest, _ http.Header) {
+				owner := sdk.AccAddress(test.ckey.PubKey().Address())
+				provider := sdk.AccAddress(test.pkey.PubKey().Address())
+				source := mtypes.LeaseID{
+					Owner:    owner.String(),
+					Provider: provider.String(),
+					DSeq:     10,
+					GSeq:     1,
+					OSeq:     1,
+				}
+				destination := source
+				destination.DSeq = 20
+				unique := []string{"app.example.com", "second.example.com"}
+				group := crd.ManifestGroup{
+					Services: []crd.ManifestService{
+						{
+							Name: "web",
+							Expose: []crd.ManifestServiceExpose{
+								{
+									Port:  80,
+									Hosts: unique,
+								},
+							},
+						},
+					},
+				}
+				sources := map[string]mtypes.LeaseID{
+					unique[0]: source,
+					unique[1]: source,
+				}
+				test.clusterService.On("FindActiveLease", mock.Anything, owner, uint64(20), uint32(1)).Return(true, destination, group, nil).Once()
+				test.pcclient.On("AllHostnames", mock.Anything).Return([]chostname.ActiveHostname{
+					{
+						ID:       source,
+						Hostname: unique[0],
+					},
+					{
+						ID:       source,
+						Hostname: unique[1],
+					},
+				}, nil).Once()
+				test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, mock.Anything, destination, sources).Return(nil).Once()
+				transferred := make(map[string]bool)
+				for _, hostname := range unique {
+					test.clusterService.On("TransferHostname", mock.Anything, destination, hostname, "web", uint32(80), &source).
+						Return(func(context.Context, mtypes.LeaseID, string, string, uint32, *mtypes.LeaseID) error {
+							if transferred[hostname] {
+								return clustertypes.ErrMigrationSourceChanged
+							}
+							transferred[hostname] = true
+							return nil
+						})
+				}
+				leases := ajwt.Leases{
+					Access: ajwt.AccessTypeGranular,
+					Permissions: ajwt.Permissions{
+						{
+							Provider: provider,
+							Access:   ajwt.AccessTypeGranular,
+							Deployments: []ajwt.PermissionDeployment{
+								{
+									DSeq:     source.DSeq,
+									Services: []string{"web"},
+									Scope:    ajwt.PermissionScopes{ajwt.PermissionScopeHostnameMigrate},
+								},
+								{
+									DSeq:     destination.DSeq,
+									Services: []string{"web"},
+									Scope:    ajwt.PermissionScopes{ajwt.PermissionScopeHostnameMigrate},
+								},
+							},
+						},
+					},
+				}
+				body := migrateRequestBody{
+					HostnamesToMigrate: hostnames,
+					DestinationDSeq:    destination.DSeq,
+					DestinationGSeq:    destination.GSeq,
+				}
+				require.Equal(t, http.StatusOK, scopedJWTRequest(t, test, http.MethodPost, "/hostname/migrate", body, leases))
+				test.hostnameClient.AssertCalled(t, "PrepareHostnamesForTransfer", mock.Anything, unique, destination, sources)
+				test.clusterService.AssertNumberOfCalls(t, "TransferHostname", len(unique))
+				test.clusterService.AssertExpectations(t)
+				test.hostnameClient.AssertExpectations(t)
 				test.pcclient.AssertExpectations(t)
 			})
 		})

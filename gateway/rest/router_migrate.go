@@ -45,6 +45,17 @@ func migrateHandler(log log.Logger, hostnameService clustertypes.HostnameService
 			return
 		}
 
+		seenHostnames := make(map[string]struct{}, len(body.HostnamesToMigrate))
+		uniqueHostnames := make([]string, 0, len(body.HostnamesToMigrate))
+		for _, hostname := range body.HostnamesToMigrate {
+			if _, seen := seenHostnames[hostname]; seen {
+				continue
+			}
+			seenHostnames[hostname] = struct{}{}
+			uniqueHostnames = append(uniqueHostnames, hostname)
+		}
+		body.HostnamesToMigrate = uniqueHostnames
+
 		owner := requestOwner(req)
 		claims := requestClaims(req)
 		did := dtypes.DeploymentID{
