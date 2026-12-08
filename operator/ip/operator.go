@@ -76,7 +76,7 @@ func (op *ipOperator) monitorUntilError(ctx context.Context) error {
 	}
 	startupTime := time.Now()
 	for _, ipPassThrough := range entries {
-		k := getStateKey(ipPassThrough.GetLeaseID(), ipPassThrough.GetSharingKey(), ipPassThrough.GetExternalPort())
+		k := getStateKey(ipPassThrough.GetLeaseID(), ipPassThrough.GetSharingKey(), ipPassThrough.GetExternalPort(), ipPassThrough.GetProtocol())
 		op.state[k] = managedIP{
 			presentLease:        ipPassThrough.GetLeaseID(),
 			presentServiceName:  ipPassThrough.GetServiceName(),
@@ -84,6 +84,7 @@ func (op *ipOperator) monitorUntilError(ctx context.Context) error {
 			presentSharingKey:   ipPassThrough.GetSharingKey(),
 			presentExternalPort: ipPassThrough.GetExternalPort(),
 			presentPort:         ipPassThrough.GetPort(),
+			presentProtocol:     ipPassThrough.GetProtocol(),
 			lastChangedAt:       startupTime,
 		}
 	}
@@ -262,7 +263,7 @@ func (op *ipOperator) applyDeleteEvent(parentCtx context.Context, ev cip.Resourc
 	err := op.mllbc.PurgeIPPassthrough(ctx, directive)
 
 	if err == nil {
-		uid := getStateKey(ev.GetLeaseID(), ev.GetSharingKey(), ev.GetExternalPort())
+		uid := getStateKey(ev.GetLeaseID(), ev.GetSharingKey(), ev.GetExternalPort(), ev.GetProtocol())
 		delete(op.state, uid)
 		op.flagState()
 	}
@@ -281,15 +282,14 @@ func buildIPDirective(ev cip.ResourceEvent) cip.ClusterIPPassthroughDirective {
 	}
 }
 
-func getStateKey(leaseID mtypes.LeaseID, sharingKey string, externalPort uint32) string {
-	// TODO - need to double check this makes sense
-	return fmt.Sprintf("%v-%s-%d", leaseID.GetOwner(), sharingKey, externalPort)
+func getStateKey(leaseID mtypes.LeaseID, sharingKey string, externalPort uint32, proto manifest.ServiceProtocol) string {
+	return fmt.Sprintf("%v-%s-%d-%s", leaseID.GetOwner(), sharingKey, externalPort, proto.ToString())
 }
 
 func (op *ipOperator) applyAddOrUpdateEvent(ctx context.Context, ev cip.ResourceEvent) error {
 	leaseID := ev.GetLeaseID()
 
-	uid := getStateKey(ev.GetLeaseID(), ev.GetSharingKey(), ev.GetExternalPort())
+	uid := getStateKey(ev.GetLeaseID(), ev.GetSharingKey(), ev.GetExternalPort(), ev.GetProtocol())
 
 	op.log.Info("connecting",
 		"lid", leaseID,
