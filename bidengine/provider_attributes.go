@@ -195,15 +195,15 @@ func (pass *providerAttrSignatureService) pushCurrAttributes() {
 
 func (pass *providerAttrSignatureService) handleEvent(ev pubsub.Event) {
 	switch ev := ev.(type) {
-	case atypes.EventTrustedAuditorCreated:
+	case *atypes.EventTrustedAuditorCreated:
 		if ev.Owner == pass.providerAddr {
 			pass.purgeAuditor(ev.Auditor)
 		}
-	case atypes.EventTrustedAuditorDeleted:
+	case *atypes.EventTrustedAuditorDeleted:
 		if ev.Owner == pass.providerAddr {
 			pass.purgeAuditor(ev.Auditor)
 		}
-	case ptypes.EventProviderUpdated:
+	case *ptypes.EventProviderUpdated:
 		if ev.Owner == pass.providerAddr {
 			pass.fetchAttributes()
 		}
