@@ -49,7 +49,7 @@ require (
 	k8s.io/code-generator v0.34.1
 	k8s.io/kubectl v0.33.3
 	k8s.io/utils v0.0.0-20260108192941-914a6e750570
-	pkg.akt.dev/go v0.4.8
+	pkg.akt.dev/go v0.4.9-0.20261110144541-03315b22dc40
 	pkg.akt.dev/go/cli v0.2.5-rc0
 	pkg.akt.dev/go/sdl v0.4.5
 	pkg.akt.dev/node v1.2.2

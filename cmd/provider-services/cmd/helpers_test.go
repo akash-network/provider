@@ -116,7 +116,7 @@ func TestEventsServiceLogsUnderEventsModule(t *testing.T) {
 
 	// The service starts although the node serves no websocket: it redials in the
 	// background rather than failing the provider's startup.
-	svc, err := newEventsService(ctx, node.URL, bus, root.With("module", "provider"))
+	svc, err := newEventsService(ctx, node.URL, bus, root.With("module", "provider"), 1)
 	require.NoError(t, err, "a node without a websocket must not fail startup")
 	defer svc.Shutdown()
 
