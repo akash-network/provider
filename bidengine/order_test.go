@@ -557,7 +557,9 @@ func Test_ShouldCloseBidWhenAlreadySetAndOld(t *testing.T) {
 		Attributes:      nil,
 	}
 
-	order, scaffold, _ := makeOrderForTest(t, true, mvbeta.BidOpen, nil, &cfg, 1)
+	// The session starts well after the bid was created, as it does when a provider
+	// restarts with a bid left open.
+	order, scaffold, _ := makeOrderForTest(t, true, mvbeta.BidOpen, nil, &cfg, testBidCreatedAt+1000)
 
 	testutil.ChannelWaitForClose(t, order.lc.Done())
 
@@ -571,6 +573,29 @@ func Test_ShouldCloseBidWhenAlreadySetAndOld(t *testing.T) {
 	}}
 
 	scaffold.txClient.AssertCalled(t, "BroadcastMsgs", mock.Anything, expMsgs, mock.Anything)
+}
+
+// Test_IsStaleBid checks the age of a bid against the height the session started at.
+// A bid found at startup was created at or before that height, so its age is the
+// session height minus the bid height, at 5s per block.
+func Test_IsStaleBid(t *testing.T) {
+	const height = 1_000_000
+	bidTimeout := 5 * time.Minute
+	timeoutBlocks := int64(bidTimeout / (5 * time.Second))
+
+	provider := &ptypes.Provider{Owner: testutil.AccAddress(t).String()}
+	o := &order{
+		cfg:     Config{BidTimeout: bidTimeout},
+		session: session.New(testutil.Logger(t), nil, provider, height),
+	}
+
+	require.True(t, o.isStaleBid(mvbeta.Bid{CreatedAt: height - timeoutBlocks - 1}), "bid older than the bid timeout")
+	require.False(t, o.isStaleBid(mvbeta.Bid{CreatedAt: height - timeoutBlocks}), "bid exactly at the bid timeout")
+	require.False(t, o.isStaleBid(mvbeta.Bid{CreatedAt: height - 1}), "recent bid")
+	require.False(t, o.isStaleBid(mvbeta.Bid{CreatedAt: height + 10}), "bid created after the session started")
+
+	o.cfg.BidTimeout = 0
+	require.False(t, o.isStaleBid(mvbeta.Bid{CreatedAt: 1}), "bid timeout disabled")
 }
 
 func Test_BidInUnexpectedStateLogsBidID(t *testing.T) {
