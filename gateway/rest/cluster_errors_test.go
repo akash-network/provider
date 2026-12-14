@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	kubeclienterrors "github.com/akash-network/provider/cluster/kube/errors"
+	ctypes "github.com/akash-network/provider/cluster/types/v1beta3"
 	"github.com/akash-network/provider/utils/httperror"
 )
 
@@ -27,6 +28,8 @@ func TestClusterErrorToHTTP(t *testing.T) {
 		{"no_manifest_for_lease", kubeclienterrors.ErrNoManifestForLease, http.StatusNotFound},
 		{"no_service_for_lease", kubeclienterrors.ErrNoServiceForLease, http.StatusNotFound},
 		{"k8s_not_found", kubeErrors.NewNotFound(schema.GroupResource{}, "lease"), http.StatusNotFound},
+		{"migration_source_changed", ctypes.ErrMigrationSourceChanged, http.StatusConflict},
+		{"k8s_conflict", kubeErrors.NewConflict(schema.GroupResource{}, "binding", stderrors.New("changed")), http.StatusConflict},
 		{"unknown", stderrors.New("other"), http.StatusInternalServerError},
 	}
 	for _, tt := range tests {

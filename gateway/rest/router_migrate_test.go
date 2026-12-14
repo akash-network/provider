@@ -97,8 +97,8 @@ func TestRouteMigrateHostname(t *testing.T) {
 		leaseID := testutil.LeaseID(t)
 		leaseID.Owner = caddr.String()
 		test.clusterService.On("FindActiveLease", mock.Anything, mock.Anything, dseq, gseq).Return(true, leaseID, mgroup, nil)
-		test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{hostname}, leaseID).Return(nil)
-		test.clusterService.On("TransferHostname", mock.Anything, leaseID, hostname, serviceName, serviceExternalPort).Return(nil)
+		test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{hostname}, leaseID, mock.Anything).Return(nil)
+		test.clusterService.On("TransferHostname", mock.Anything, leaseID, hostname, serviceName, serviceExternalPort, mock.Anything).Return(nil)
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
 		defer cancel()
@@ -148,7 +148,7 @@ func TestRouteMigrateHostnamePrepareFails(t *testing.T) {
 		leaseID := testutil.LeaseID(t)
 		leaseID.Owner = caddr.String()
 		test.clusterService.On("FindActiveLease", mock.Anything, mock.Anything, dseq, gseq).Return(true, leaseID, mgroup, nil)
-		test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{hostname}, leaseID).Return(io.EOF)
+		test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{hostname}, leaseID, mock.Anything).Return(io.EOF)
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
 		defer cancel()
@@ -198,8 +198,8 @@ func TestRouteMigrateHostnameTransferFails(t *testing.T) {
 		leaseID.Owner = caddr.String()
 
 		test.clusterService.On("FindActiveLease", mock.Anything, mock.Anything, dseq, gseq).Return(true, leaseID, mgroup, nil)
-		test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{hostname}, leaseID).Return(nil)
-		test.clusterService.On("TransferHostname", mock.Anything, leaseID, hostname, serviceName, serviceExternalPort).Return(io.EOF)
+		test.hostnameClient.On("PrepareHostnamesForTransfer", mock.Anything, []string{hostname}, leaseID, mock.Anything).Return(nil)
+		test.clusterService.On("TransferHostname", mock.Anything, leaseID, hostname, serviceName, serviceExternalPort, mock.Anything).Return(io.EOF)
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
 		defer cancel()
@@ -249,7 +249,7 @@ func TestRouteMigrateEndpointDeclareIPFails(t *testing.T) {
 		}
 
 		test.clusterService.On("FindActiveLease", mock.Anything, mock.Anything, dseq, gseq).Return(true, leaseID, mgroup, nil)
-		test.pcclient.On("DeclareIP", mock.Anything, leaseID, serviceName, uint32(80), uint32(80), mock.Anything, mock.Anything, true).
+		test.pcclient.On("DeclareIP", mock.Anything, leaseID, serviceName, uint32(80), uint32(80), mock.Anything, mock.Anything, true, mock.Anything).
 			Return(errors.New("declare ip failed"))
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)

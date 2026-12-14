@@ -132,7 +132,7 @@ func newRouter(log log.Logger, addr sdk.Address, pclient provider.Client, ctxCon
 
 	hostnameRouter := authedRouter.PathPrefix(apclient.HostnamePrefix).Subrouter()
 	hostnameRouter.HandleFunc(apclient.MigratePathPrefix,
-		migrateHandler(log, pclient.Hostname(), pclient.ClusterService())).
+		migrateHandler(log, pclient.Hostname(), pclient.ClusterService(), pclient.Cluster())).
 		Methods(http.MethodPost)
 
 	endpointRouter := authedRouter.PathPrefix(apclient.EndpointPrefix).Subrouter()
@@ -206,6 +206,7 @@ func newRouter(log log.Logger, addr sdk.Address, pclient provider.Client, ctxCon
 
 	srouter := lrouter.PathPrefix("/service/{serviceName}").Subrouter()
 	srouter.Use(
+		requireEndpointScopeForLeaseID(ajwt.PermissionScopeStatus),
 		requireService(),
 	)
 

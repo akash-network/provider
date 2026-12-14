@@ -71,7 +71,7 @@ func (rr ReservationResult) Wait(wait <-chan struct{}) ([]string, error) {
 	}
 }
 
-func (sh *SimpleHostnames) PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID mtypes.LeaseID) error {
+func (sh *SimpleHostnames) PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID mtypes.LeaseID, sources map[string]mtypes.LeaseID) error {
 	sh.lock.Lock()
 	defer sh.lock.Unlock()
 	errCh := make(chan error, 1)
@@ -80,7 +80,7 @@ func (sh *SimpleHostnames) PrepareHostnamesForTransfer(ctx context.Context, host
 		return err
 	}
 
-	prepareHostnamesImpl(sh.Hostnames, hostnames, hID, errCh)
+	prepareHostnamesImpl(sh.Hostnames, hostnames, hID, sources, errCh)
 
 	select {
 	case <-ctx.Done():
@@ -90,10 +90,18 @@ func (sh *SimpleHostnames) PrepareHostnamesForTransfer(ctx context.Context, host
 	}
 }
 
-func prepareHostnamesImpl(store map[string]hostnameID, hostnames []string, hID hostnameID, errCh chan<- error) {
+func prepareHostnamesImpl(store map[string]hostnameID, hostnames []string, hID hostnameID, sources map[string]mtypes.LeaseID, errCh chan<- error) {
 	toChange := make([]string, 0, len(hostnames))
 	for _, hostname := range hostnames {
 		existingID, ok := store[hostname]
+		if sources != nil {
+			source, found := sources[hostname]
+			expected, err := hostnameIDFromLeaseID(source)
+			if err != nil || !found || !ok || (!existingID.Equals(expected) && !existingID.Equals(hID)) {
+				errCh <- ctypes.ErrMigrationSourceChanged
+				return
+			}
+		}
 		if ok {
 			if existingID.owner.Equals(hID.owner) {
 				toChange = append(toChange, hostname)
@@ -256,6 +264,7 @@ type canReserveRequest struct {
 }
 
 type prepareTransferRequest struct {
+	sources   map[string]mtypes.LeaseID
 	hostnames []string
 	hID       hostnameID
 	chErr     chan<- error
@@ -330,7 +339,7 @@ loop:
 		case v := <-hs.releases:
 			releaseHostnamesImpl(hs.inUse, v)
 		case request := <-hs.prepareRequest:
-			prepareHostnamesImpl(hs.inUse, request.hostnames, request.hID, request.chErr)
+			prepareHostnamesImpl(hs.inUse, request.hostnames, request.hID, request.sources, request.chErr)
 
 		}
 	}
@@ -339,7 +348,7 @@ loop:
 
 var ErrHostnameNotAllowed = errors.New("hostname not allowed")
 
-func (hs *hostnameService) PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID mtypes.LeaseID) error {
+func (hs *hostnameService) PrepareHostnamesForTransfer(ctx context.Context, hostnames []string, leaseID mtypes.LeaseID, sources map[string]mtypes.LeaseID) error {
 	chErr := make(chan error, 1)
 
 	hID, err := hostnameIDFromLeaseID(leaseID)
@@ -348,6 +357,7 @@ func (hs *hostnameService) PrepareHostnamesForTransfer(ctx context.Context, host
 	}
 
 	v := prepareTransferRequest{
+		sources:   sources,
 		hostnames: hostnames,
 		hID:       hID,
 		chErr:     chErr,

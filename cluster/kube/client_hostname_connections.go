@@ -29,7 +29,7 @@ type hostnameResourceEvent struct {
 	externalPort uint32
 }
 
-func (c *client) DeclareHostname(ctx context.Context, lID mtypes.LeaseID, host string, serviceName string, externalPort uint32) error {
+func (c *client) DeclareHostname(ctx context.Context, lID mtypes.LeaseID, host string, serviceName string, externalPort uint32, source *mtypes.LeaseID) error {
 	// Label each entry with the standard labels
 	labels := map[string]string{
 		builder.AkashManagedLabelName: "true",
@@ -44,6 +44,16 @@ func (c *client) DeclareHostname(ctx context.Context, lID mtypes.LeaseID, host s
 			update = false
 		} else {
 			return err
+		}
+	}
+
+	if source != nil {
+		if !update {
+			return ctypes.ErrMigrationSourceChanged
+		}
+		current, err := obj.Spec.LeaseID()
+		if err != nil || !current.Equals(*source) {
+			return ctypes.ErrMigrationSourceChanged
 		}
 	}
 

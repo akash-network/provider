@@ -60,7 +60,7 @@ func (c *client) PurgeDeclaredIP(ctx context.Context, leaseID mtypes.LeaseID, se
 	})
 }
 
-func (c *client) DeclareIP(ctx context.Context, lID mtypes.LeaseID, serviceName string, port uint32, externalPort uint32, proto manifest.ServiceProtocol, sharingKey string, overwrite bool) error {
+func (c *client) DeclareIP(ctx context.Context, lID mtypes.LeaseID, serviceName string, port uint32, externalPort uint32, proto manifest.ServiceProtocol, sharingKey string, overwrite bool, source *mtypes.LeaseID) error {
 	log := c.log.With("lid", lID)
 
 	// Note: This interface expects sharing key to contain a value that is unique per deployment owner, in this
@@ -75,6 +75,16 @@ func (c *client) DeclareIP(ctx context.Context, lID mtypes.LeaseID, serviceName 
 			return err
 		}
 		exists = false
+	}
+
+	if source != nil {
+		if !exists {
+			return ctypes.ErrMigrationSourceChanged
+		}
+		current, err := foundEntry.Spec.LeaseID.FromCRD()
+		if err != nil || !current.Equals(*source) {
+			return ctypes.ErrMigrationSourceChanged
+		}
 	}
 
 	if exists && !overwrite {
