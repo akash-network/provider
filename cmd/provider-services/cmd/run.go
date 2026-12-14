@@ -118,6 +118,7 @@ const (
 	FlagEnableIPOperator                 = "ip-operator"
 	FlagTxBroadcastTimeout               = "tx-broadcast-timeout"
 	FlagMonitorMaxRetries                = "monitor-max-retries"
+	FlagEventsReplayBlocks               = "events-replay-blocks"
 	FlagMonitorRetryPeriod               = "monitor-retry-period"
 	FlagMonitorRetryPeriodJitter         = "monitor-retry-period-jitter"
 	FlagPersistentConfigBackend          = "persistent-config-backend"
@@ -819,7 +820,8 @@ func doRunCmd(ctx context.Context, cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	evtSvc, err := newEventsService(ctx, cctx.NodeURI, bus, logger)
+	evtSvc, err := newEventsService(ctx, cctx.NodeURI, bus, logger,
+		events.WithStartHeight(replayStartHeight(currentBlockHeight, statusResult.SyncInfo.EarliestBlockHeight, viper.GetInt64(FlagEventsReplayBlocks))))
 	if err != nil {
 		return err
 	}
@@ -1010,8 +1012,15 @@ func doRunCmd(ctx context.Context, cmd *cobra.Command, _ []string) error {
 // background while events keep flowing by polling, so it does not hold up startup. The
 // service adds "cmp" and "name" to the logger it is given, but not "module", so that is
 // bound here for the module filter to apply.
-func newEventsService(ctx context.Context, nodeURI string, bus pubsub.Bus, logger log.Logger) (events.Service, error) {
-	return events.NewEvents(ctx, nodeURI, "provider-cli", bus, events.WithLogger(logger.With("module", "events")))
+func newEventsService(ctx context.Context, nodeURI string, bus pubsub.Bus, logger log.Logger, opts ...events.Option) (events.Service, error) {
+	opts = append(opts, events.WithLogger(logger.With("module", "events")))
+	return events.NewEvents(ctx, nodeURI, "provider-cli", bus, opts...)
+}
+
+// replayStartHeight returns the height chain events are replayed after at startup,
+// never below what the node retains.
+func replayStartHeight(latest, earliest, blocks int64) int64 {
+	return max(latest-blocks, earliest-1, 0)
 }
 
 // attestationSidecarEnv returns the environment injected into attestation sidecars:

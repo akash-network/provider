@@ -167,6 +167,27 @@ func (nullProviderAttrSignatureService) GetAttributes() (attrtypes.Attributes, e
 
 const testBidCreatedAt = 1234556789
 
+var testOrderState = mvbeta.OrderOpen
+
+var (
+	errTestBidNotFound = errors.New("rpc error: code = NotFound desc = invalid bid: bid not found")
+	errTestUnavailable = errors.New("rpc error: code = Unavailable desc = connection refused")
+
+	// failures returned by the Bid query before it answers; -1 fails every call
+	testBidQueryFailures int
+	testOrderQueryErr    error
+)
+
+func setOrderCheckFailures(t *testing.T, bidFailures int, orderErr error) {
+	delay := orderCheckRetryDelay
+	orderCheckRetryDelay = time.Millisecond
+	testBidQueryFailures, testOrderQueryErr = bidFailures, orderErr
+	t.Cleanup(func() {
+		orderCheckRetryDelay = delay
+		testBidQueryFailures, testOrderQueryErr = 0, nil
+	})
+}
+
 func makeOrderForTest(
 	t *testing.T,
 	checkForExistingBid bool,
@@ -224,7 +245,7 @@ func makeOrderForTestWithLogger(
 	ctx := context.Background()
 	ctx = context.WithValue(ctx, fromctx.CtxKeyPubSub, tpubsub.New(ctx, 1000))
 	ctx = context.WithValue(ctx, fromctx.CtxKeyPersistentConfig, pcfg)
-	myService, err := NewService(ctx, scaffold.queryClient, mySession, scaffold.cluster, scaffold.testBus, waiter.NewNullWaiter(), cfg)
+	myService, err := NewService(ctx, mySession, scaffold.cluster, scaffold.testBus, waiter.NewNullWaiter(), cfg)
 	require.NoError(t, err)
 	require.NotNil(t, myService)
 
@@ -244,7 +265,23 @@ func makeOrderForTestWithLogger(
 				CreatedAt: testBidCreatedAt,
 			},
 		}
-		scaffold.marketMocks.On("Bid", mock.Anything, queryBidRequest).Return(response, nil)
+		if bidState == mvbeta.BidStateInvalid {
+			switch {
+			case testBidQueryFailures < 0:
+				scaffold.marketMocks.On("Bid", mock.Anything, queryBidRequest).Return(nil, errTestUnavailable)
+			case testBidQueryFailures > 0:
+				scaffold.marketMocks.On("Bid", mock.Anything, queryBidRequest).Return(nil, errTestUnavailable).Times(testBidQueryFailures)
+			}
+			scaffold.marketMocks.On("Bid", mock.Anything, queryBidRequest).Return(nil, errTestBidNotFound)
+			orderResponse := &mvbeta.QueryOrderResponse{Order: mvbeta.Order{ID: scaffold.orderID, State: testOrderState}}
+			if testOrderQueryErr != nil {
+				orderResponse = nil
+			}
+			scaffold.marketMocks.On("Order", mock.Anything, &mvbeta.QueryOrderRequest{ID: scaffold.orderID}).
+				Return(orderResponse, testOrderQueryErr)
+		} else {
+			scaffold.marketMocks.On("Bid", mock.Anything, queryBidRequest).Return(response, nil)
+		}
 	}
 
 	reservationFulfilledNotify := make(chan int, 1)
@@ -598,6 +635,71 @@ func Test_IsStaleBid(t *testing.T) {
 	require.False(t, o.isStaleBid(mvbeta.Bid{CreatedAt: 1}), "bid timeout disabled")
 }
 
+func Test_BidsOnOpenOrderWithoutBid(t *testing.T) {
+	order, scaffold, reserved := makeOrderForTest(t, true, mvbeta.BidStateInvalid, nil, nil, testBidCreatedAt)
+
+	select {
+	case <-reserved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reservation for an open order")
+	}
+
+	order.lc.Shutdown(nil)
+	testutil.ChannelWaitForClose(t, order.lc.Done())
+	scaffold.marketMocks.AssertCalled(t, "Order", mock.Anything, mock.Anything)
+}
+
+func Test_RetriesOrderCheckThenBids(t *testing.T) {
+	setOrderCheckFailures(t, 1, nil)
+
+	order, scaffold, reserved := makeOrderForTest(t, true, mvbeta.BidStateInvalid, nil, nil, testBidCreatedAt)
+
+	select {
+	case <-reserved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reservation after the bid query recovered")
+	}
+
+	order.lc.Shutdown(nil)
+	testutil.ChannelWaitForClose(t, order.lc.Done())
+	scaffold.marketMocks.AssertNumberOfCalls(t, "Bid", 2)
+}
+
+func Test_NoBidWhileOrderCheckFails(t *testing.T) {
+	for name, tc := range map[string]struct {
+		bidFailures int
+		orderErr    error
+		query       string
+	}{
+		"bid query":   {bidFailures: -1, query: "Bid"},
+		"order query": {orderErr: errTestUnavailable, query: "Order"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setOrderCheckFailures(t, tc.bidFailures, tc.orderErr)
+
+			order, scaffold, _ := makeOrderForTest(t, true, mvbeta.BidStateInvalid, nil, nil, testBidCreatedAt)
+
+			testutil.ChannelWaitForClose(t, order.lc.Done())
+
+			scaffold.marketMocks.AssertNumberOfCalls(t, tc.query, orderCheckAttempts)
+			scaffold.cluster.AssertNotCalled(t, "Reserve", scaffold.orderID, mock.Anything)
+			scaffold.txClient.AssertNotCalled(t, "BroadcastMsgs", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func Test_SkipsOrderNoLongerOpen(t *testing.T) {
+	testOrderState = mvbeta.OrderActive
+	t.Cleanup(func() { testOrderState = mvbeta.OrderOpen })
+
+	order, scaffold, _ := makeOrderForTest(t, true, mvbeta.BidStateInvalid, nil, nil, testBidCreatedAt)
+
+	testutil.ChannelWaitForClose(t, order.lc.Done())
+
+	scaffold.cluster.AssertNotCalled(t, "Reserve", scaffold.orderID, mock.Anything)
+	scaffold.txClient.AssertNotCalled(t, "BroadcastMsgs", mock.Anything, mock.Anything, mock.Anything)
+}
+
 func Test_BidInUnexpectedStateLogsBidID(t *testing.T) {
 	rec := logtest.New()
 	order, scaffold, _ := makeOrderForTestWithLogger(t, rec, true, mvbeta.BidClosed, nil, nil, testBidCreatedAt)
@@ -612,7 +714,7 @@ func Test_BidInUnexpectedStateLogsBidID(t *testing.T) {
 			continue
 		}
 		found = true
-		require.Equal(t, "error", e.Level)
+		require.Equal(t, "info", e.Level)
 		require.Equal(t, *scaffold.bidID, e.KV["bid"])
 		require.Equal(t, scaffold.orderID, e.KV["oid"])
 		require.Equal(t, mvbeta.BidClosed, e.KV["bid_state"])

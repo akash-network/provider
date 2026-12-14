@@ -2,6 +2,7 @@ package bidengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"time"
@@ -142,7 +143,13 @@ func newOrderInternal(svc *service, oid mtypes.OrderID, cfg Config, pass Provide
 	return order, nil
 }
 
-var matchBidNotFound = regexp.MustCompile("^.+bid not found.+$")
+var matchBidNotFound = regexp.MustCompile("bid not found")
+
+var errOrderNotOpen = errors.New("order not open")
+
+const orderCheckAttempts = 3
+
+var orderCheckRetryDelay = 2 * time.Second
 
 func (o *order) bidTimeoutEnabled() bool {
 	return o.cfg.BidTimeout > time.Duration(0)
@@ -211,19 +218,41 @@ func (o *order) run(checkForExistingBid bool) {
 		return runner.NewResult(res.GetGroup(), err)
 	})
 
+	events := o.sub.Events()
+
 	// Load existing bid if needed
 	if checkForExistingBid {
 		queryBidCh = runner.Do(func() runner.Result {
-			return runner.NewResult(o.session.Client().Query().Market().Bid(
-				ctx,
-				&mvbeta.QueryBidRequest{
-					ID: o.bidID(),
-				},
-			))
+			market := o.session.Client().Query().Market()
+			for attempt := 1; ; attempt++ {
+				bid, err := market.Bid(ctx, &mvbeta.QueryBidRequest{ID: o.bidID()})
+				if err == nil {
+					return runner.NewResult(bid, nil)
+				}
+				if matchBidNotFound.MatchString(err.Error()) {
+					res, oerr := market.Order(ctx, &mvbeta.QueryOrderRequest{ID: o.orderID})
+					if oerr == nil {
+						if res.Order.State != mvbeta.OrderOpen {
+							return runner.NewResult(nil, errOrderNotOpen)
+						}
+						return runner.NewResult(nil, err)
+					}
+					err = oerr
+				}
+				if attempt == orderCheckAttempts {
+					return runner.NewResult(nil, err)
+				}
+				select {
+				case <-ctx.Done():
+					return runner.NewResult(nil, ctx.Err())
+				case <-time.After(orderCheckRetryDelay):
+				}
+			}
 		})
-		// Hide the group details result for later
+		// Hide the group details result and chain events until the order is checked
 		storedGroupCh = groupch
 		groupch = nil
+		events = nil
 	}
 
 	bidPlaced := false
@@ -238,13 +267,16 @@ loop:
 			err := queryBid.Error()
 			bidFound := true
 			if err != nil {
+				if errors.Is(err, errOrderNotOpen) {
+					blog.Debug("order no longer open")
+					break loop
+				}
 				// Use super-advanced technique for detecting if bid is not on blockchain
-				if matchBidNotFound.MatchString(err.Error()) {
-					bidFound = false
-				} else {
+				if !matchBidNotFound.MatchString(err.Error()) {
 					blog.Error("could not get existing bid", "err", err, "errtype", fmt.Sprintf("%T", err))
 					break loop
 				}
+				bidFound = false
 			}
 
 			if bidFound {
@@ -253,7 +285,7 @@ loop:
 				bid := bidResponse.GetBid()
 				bidState := bid.GetState()
 				if bidState != mvbeta.BidOpen {
-					blog.Error("bid in unexpected state", "bid_state", bidState)
+					blog.Info("bid in unexpected state", "bid_state", bidState)
 					break loop
 				}
 				bidPlaced = true
@@ -267,8 +299,9 @@ loop:
 			}
 			groupch = storedGroupCh // Allow getting the group details result now
 			storedGroupCh = nil
+			events = o.sub.Events()
 
-		case ev := <-o.sub.Events():
+		case ev := <-events:
 			switch ev := ev.(type) {
 			case *mtypes.EventLeaseCreated:
 				// different group
