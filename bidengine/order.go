@@ -170,7 +170,7 @@ func (o *order) isStaleBid(bid mvbeta.Bid) bool {
 	// do not try anything clever here like asking the RPC node for the current height
 	// just use the height from when the session is created
 	createdAtBlock := bid.GetCreatedAt()
-	blockAge := createdAtBlock - o.session.CreatedAtBlockHeight()
+	blockAge := o.session.CreatedAtBlockHeight() - createdAtBlock
 	const minTimePerBlock = 5 * time.Second
 	atLeastThisOld := time.Duration(blockAge) * minTimePerBlock
 	return atLeastThisOld > o.cfg.BidTimeout
