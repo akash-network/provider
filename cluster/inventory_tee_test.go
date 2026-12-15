@@ -2,10 +2,11 @@ package cluster
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tpubsub "github.com/troian/pubsub"
 
@@ -36,7 +37,7 @@ func (c *teeInventoryClient) DetectTEEPlatform(ctx context.Context) ctypes.TEEPl
 
 func startTEEInventory(t *testing.T, client Client, deployments ...ctypes.IDeployment) (*inventoryService, cinventory.NullClient) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	t.Cleanup(cancel)
 	source := cinventory.NewNull(ctx, "node")
 	ctx = context.WithValue(ctx, cfromctx.CtxKeyClientInventory, source)
@@ -77,6 +78,7 @@ func TestInventoryRejectsUnresolvedTEEPlatform(t *testing.T) {
 	is.handleRequest(inventoryRequest{
 		order:     order,
 		resources: group,
+		teeType:   ctypes.TEETypeCPU,
 		ch:        ch,
 	}, state)
 
@@ -90,17 +92,78 @@ func TestInventoryRejectsUnresolvedTEEPlatform(t *testing.T) {
 	require.Equal(t, order, entries[0].KV["oid"])
 }
 
-func TestInventoryDiscoversTEEOnLaterUpdate(t *testing.T) {
+func teeOrderForInventoryTest() dvbeta.GroupSpec {
+	group := makeGroupForInventoryTest(false, false, false)
+	req := dvbeta.GroupSpec{Resources: group.GetResourceUnits()}
+	req.Resources[0].CPU = &rtypes.CPU{Units: rtypes.NewResourceValue(100)}
+	req.Resources[0].Memory = &rtypes.Memory{Quantity: rtypes.NewResourceValue(1024)}
+	req.Requirements.Attributes = attrtypes.Attributes{
+		{
+			Key:   "tee/type",
+			Value: "cpu",
+		},
+	}
+	return req
+}
+
+func TestInventoryDiscoversTEEOnDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var probes atomic.Int32
+		var labeled atomic.Bool
+		client := &teeInventoryClient{
+			detect: func(context.Context) ctypes.TEEPlatform {
+				probes.Add(1)
+				if labeled.Load() {
+					return ctypes.TEEPlatformSNP
+				}
+				return ctypes.TEEPlatformNone
+			},
+		}
+		inv, source := startTEEInventory(t, client)
+		synctest.Wait()
+		require.True(t, source.Commit(dvbeta.GroupSpec{}))
+		synctest.Wait()
+		ordinary := teeOrderForInventoryTest()
+		ordinary.Requirements.Attributes = nil
+		_, err := inv.reserve(testutil.LeaseID(t).OrderID(), ordinary)
+		require.NoError(t, err)
+		bad := teeOrderForInventoryTest()
+		bad.Requirements.Attributes[0].Value = "bogus"
+		_, err = inv.reserve(testutil.LeaseID(t).OrderID(), bad)
+		require.ErrorContains(t, err, "invalid tee/type")
+		require.Zero(t, probes.Load())
+
+		request := teeOrderForInventoryTest()
+		for range 2 {
+			_, err = inv.reserve(testutil.LeaseID(t).OrderID(), request)
+			require.ErrorIs(t, err, errTEEPlatformUnresolved)
+		}
+		require.Equal(t, int32(1), probes.Load())
+
+		// A label-only change emits no inventory snapshot. Time passing
+		// alone must not trigger another list either.
+		labeled.Store(true)
+		time.Sleep(time.Minute)
+		require.Equal(t, int32(1), probes.Load())
+		for range 2 {
+			res, err := inv.reserve(testutil.LeaseID(t).OrderID(), request)
+			require.NoError(t, err)
+			params := res.ClusterParams().(crd.ReservationClusterSettings)
+			require.Equal(t, ctypes.RuntimeClassKataQemuSNP, params[1].RuntimeClass)
+		}
+		require.Equal(t, int32(2), probes.Load())
+	})
+}
+
+func TestInventorySharesTEEProbeWithoutBlockingOrdinaryOrders(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	first := true
+	var probes atomic.Int32
 	client := &teeInventoryClient{
 		detect: func(ctx context.Context) ctypes.TEEPlatform {
-			if first {
-				first = false
-				return ctypes.TEEPlatformNone
+			if probes.Add(1) == 1 {
+				close(started)
 			}
-			close(started)
 			select {
 			case <-ctx.Done():
 				return ctypes.TEEPlatformNone
@@ -109,39 +172,38 @@ func TestInventoryDiscoversTEEOnLaterUpdate(t *testing.T) {
 			}
 		},
 	}
-	inv, source := startTEEInventory(t, client)
-	group := makeGroupForInventoryTest(false, false, false)
-	request := dvbeta.GroupSpec{Resources: group.GetResourceUnits()}
-	request.Requirements.Attributes = attrtypes.Attributes{
-		{
-			Key:   "tee/type",
-			Value: "cpu",
-		},
+	inv, _ := startTEEInventory(t, client)
+	results := make(chan error, 3)
+	for range 2 {
+		order := testutil.LeaseID(t).OrderID()
+		go func() {
+			_, err := inv.reserve(order, teeOrderForInventoryTest())
+			results <- err
+		}()
 	}
-	order := testutil.LeaseID(t).OrderID()
-	_, err := inv.reserve(order, request)
-	require.ErrorIs(t, err, errTEEPlatformUnresolved)
-
-	// A slow node list on the next snapshot must not stall ordinary bids.
-	require.True(t, source.Commit(dvbeta.GroupSpec{}))
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("inventory update did not trigger TEE detection")
+		t.Fatal("TEE orders did not trigger discovery")
 	}
-	ordinary := dvbeta.GroupSpec{Resources: group.GetResourceUnits()}
-	ordinary.Resources[0].CPU = &rtypes.CPU{Units: rtypes.NewResourceValue(100)}
-	ordinary.Resources[0].Memory = &rtypes.Memory{Quantity: rtypes.NewResourceValue(1024)}
-	_, err = inv.reserve(testutil.LeaseID(t).OrderID(), ordinary)
-	require.NoError(t, err)
+	ordinary := teeOrderForInventoryTest()
+	ordinary.Requirements.Attributes = nil
+	order := testutil.LeaseID(t).OrderID()
+	go func() {
+		_, err := inv.reserve(order, ordinary)
+		results <- err
+	}()
+	select {
+	case err := <-results:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("ordinary bid stalled behind TEE discovery")
+	}
 	close(release)
-
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		res, err := inv.reserve(order, request)
-		require.NoError(c, err)
-		params := res.ClusterParams().(crd.ReservationClusterSettings)
-		require.Equal(c, ctypes.RuntimeClassKataQemuSNP, params[1].RuntimeClass)
-	}, 3*time.Second, 10*time.Millisecond)
+	for range 2 {
+		require.NoError(t, <-results)
+	}
+	require.Equal(t, int32(1), probes.Load())
 }
 
 func TestInventoryReservesRestoredSidecarBeforeDiscovery(t *testing.T) {

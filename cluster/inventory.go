@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -82,9 +83,11 @@ type invSnapshotResp struct {
 }
 
 type inventoryRequest struct {
-	order     mtypes.OrderID
-	resources dtypes.ResourceGroup
-	ch        chan<- inventoryResponse
+	order       mtypes.OrderID
+	resources   dtypes.ResourceGroup
+	teeType     ctypes.TEEType
+	teePlatform ctypes.TEEPlatform
+	ch          chan<- inventoryResponse
 }
 
 type inventoryResponse struct {
@@ -94,7 +97,7 @@ type inventoryResponse struct {
 
 type inventoryService struct {
 	config                 Config
-	client                 Client
+	resolveTEEPlatform     func() ctypes.TEEPlatform
 	sub                    pubsub.Subscriber
 	statusch               chan chan<- inventoryV1.InventoryMetrics
 	statusV1ch             chan chan<- invSnapshotResp
@@ -107,7 +110,6 @@ type inventoryService struct {
 	lc                     lifecycle.Lifecycle
 	waiter                 waiter.OperatorWaiter
 	availableExternalPorts uint
-	teePlatform            ctypes.TEEPlatform
 
 	clients struct {
 		ip        cip.Client
@@ -131,7 +133,7 @@ func newInventoryService(
 
 	is := &inventoryService{
 		config:                 config,
-		client:                 client,
+		resolveTEEPlatform:     newTEEPlatformResolver(ctx, client, log),
 		sub:                    sub,
 		statusch:               make(chan chan<- inventoryV1.InventoryMetrics),
 		statusV1ch:             make(chan chan<- invSnapshotResp),
@@ -204,11 +206,24 @@ func (is *inventoryService) reserve(order mtypes.OrderID, resources dtypes.Resou
 		}
 	}
 
+	teeType, err := teeTypeFromResourceGroup(resources)
+	if err != nil {
+		inventoryRequestsCounter.WithLabelValues("reserve", "invalid-tee-type").Inc()
+		return nil, err
+	}
+
 	ch := make(chan inventoryResponse, 1)
 	req := inventoryRequest{
 		order:     order,
 		resources: resources,
+		teeType:   teeType,
 		ch:        ch,
+	}
+
+	// Probe in the order's goroutine so a slow Kubernetes list cannot
+	// block inventory updates, ordinary bids, or reservation releases.
+	if teeType.IsCC() {
+		req.teePlatform = is.resolveTEEPlatform()
 	}
 
 	select {
@@ -562,14 +577,8 @@ func teeTypeFromClusterParams(cp interface{}) (ctypes.TEEType, error) {
 func (is *inventoryService) handleRequest(req inventoryRequest, state *inventoryServiceState) {
 	log := is.log.With("oid", req.order)
 
-	teeType, err := teeTypeFromResourceGroup(req.resources)
-	if err != nil {
-		inventoryRequestsCounter.WithLabelValues("reserve", "invalid-tee-type").Inc()
-		req.ch <- inventoryResponse{err: err}
-		return
-	}
-	if teeType.IsCC() && is.teePlatform == ctypes.TEEPlatformNone {
-		log.Info("TEE platform unresolved", "tee_type", teeType)
+	if req.teeType.IsCC() && req.teePlatform == ctypes.TEEPlatformNone {
+		log.Info("TEE platform unresolved", "tee_type", req.teeType)
 		inventoryRequestsCounter.WithLabelValues("reserve", "unresolved-tee-platform").Inc()
 		req.ch <- inventoryResponse{err: errTEEPlatformUnresolved}
 		return
@@ -603,8 +612,8 @@ func (is *inventoryService) handleRequest(req inventoryRequest, state *inventory
 		reservation.ipsConfirmed = true // No IPs, just mark it as confirmed implicitly
 	}
 
-	reservation.teeType = teeType
-	err = state.inventory.Adjust(reservation, ctypes.WithTEEType(teeType), ctypes.WithTEEPlatform(is.teePlatform))
+	reservation.teeType = req.teeType
+	err := state.inventory.Adjust(reservation, ctypes.WithTEEType(req.teeType), ctypes.WithTEEPlatform(req.teePlatform))
 	if err != nil {
 		log.Info("insufficient capacity for reservation")
 		inventoryRequestsCounter.WithLabelValues("reserve", "insufficient-capacity").Inc()
@@ -618,19 +627,28 @@ func (is *inventoryService) handleRequest(req inventoryRequest, state *inventory
 	inventoryRequestsCounter.WithLabelValues("reserve", "create").Inc()
 }
 
-// Coalesce inventory updates while a node list is in flight. A cluster with
-// no TEE nodes must still be able to process ordinary reservations.
-func (is *inventoryService) retryTEEPlatform(ctx context.Context, updates <-chan struct{}, detected chan<- ctypes.TEEPlatform) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-updates:
-			if platform := is.client.DetectTEEPlatform(ctx); platform != ctypes.TEEPlatformNone {
-				detected <- platform
-				return
-			}
+// A TEE label change need not produce an inventory update. Let the next TEE
+// order retry a miss, limiting bursts to one node list per cooldown.
+func newTEEPlatformResolver(ctx context.Context, client Client, log log.Logger) func() ctypes.TEEPlatform {
+	const retryDelay = 30 * time.Second
+	var mu sync.Mutex
+	var platform ctypes.TEEPlatform
+	var retryAfter time.Time
+
+	return func() ctypes.TEEPlatform {
+		mu.Lock()
+		defer mu.Unlock()
+		if platform != ctypes.TEEPlatformNone || time.Now().Before(retryAfter) || ctx.Err() != nil {
+			return platform
 		}
+
+		platform = client.DetectTEEPlatform(ctx)
+		if platform == ctypes.TEEPlatformNone {
+			retryAfter = time.Now().Add(retryDelay)
+		} else {
+			log.Info("detected TEE platform", "platform", platform)
+		}
+		return platform
 	}
 }
 
@@ -660,8 +678,6 @@ func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservat
 	invupch := make(chan ctypes.Inventory, 1)
 
 	invch := is.clients.inventory.ResultChan()
-	var teeUpdates chan struct{}
-	teeDetected := make(chan ctypes.TEEPlatform, 1)
 	var reservech <-chan inventoryRequest
 
 	resumeProcessingReservations := func() {
@@ -812,30 +828,9 @@ loop:
 			} else {
 				inventoryRequestsCounter.WithLabelValues("status", "error").Inc()
 			}
-		case platform := <-teeDetected:
-			teeUpdates = nil
-			is.teePlatform = platform
-			is.log.Info("detected TEE platform", "platform", platform)
 		case inv := <-invch:
 			if inv == nil {
 				continue
-			}
-
-			// The inventory operator labels managed nodes independently of the
-			// startup waiter. Probe on the first snapshot, then retry off-loop.
-			if teeUpdates != nil {
-				select {
-				case teeUpdates <- struct{}{}:
-				default:
-				}
-			} else if is.teePlatform == ctypes.TEEPlatformNone {
-				is.teePlatform = is.client.DetectTEEPlatform(ctx)
-				if is.teePlatform == ctypes.TEEPlatformNone {
-					teeUpdates = make(chan struct{}, 1)
-					go is.retryTEEPlatform(rctx, teeUpdates, teeDetected)
-				} else {
-					is.log.Info("detected TEE platform", "platform", is.teePlatform)
-				}
 			}
 
 			select {
