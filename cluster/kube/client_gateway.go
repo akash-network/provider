@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	mtypes "pkg.akt.dev/go/node/market/v1"
 	metricsutils "pkg.akt.dev/node/util/metrics"
@@ -12,10 +13,24 @@ import (
 	chostname "github.com/akash-network/provider/cluster/types/v1beta3/clients/hostname"
 )
 
-// errGatewayProviderUnavailable is returned when the Gateway API implementation
-// could not be resolved at startup. The hostname operator, not provider-services,
-// renders tenant routes, so the kube client never fails construction over it.
 var errGatewayProviderUnavailable = errors.New("kube: gateway provider unavailable")
+
+// gatewayImplementation resolves the Gateway API implementation on first use, so
+// only a process that renders routes reads the Gateway. A failure is not cached.
+func (c *client) gatewayImplementation(ctx context.Context) (gateway.GatewayProvider, error) {
+	c.gatewayMu.Lock()
+	defer c.gatewayMu.Unlock()
+
+	if c.gatewayImpl == nil {
+		impl, err := gateway.ResolveProvider(ctx, c.dc, c.gatewayProvider, c.gatewayNamespace, c.gatewayName, c.log)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", errGatewayProviderUnavailable, err)
+		}
+		c.gatewayImpl = impl
+	}
+
+	return c.gatewayImpl, nil
+}
 
 // httpRouteMetricsObserver implements gateway.HTTPRouteObserver for metrics tracking.
 type httpRouteMetricsObserver struct{}
@@ -35,8 +50,9 @@ func (httpRouteMetricsObserver) OnDelete(err error) {
 var _ gateway.HTTPRouteObserver = httpRouteMetricsObserver{}
 
 func (c *client) ConnectHostnameToDeployment(ctx context.Context, directive chostname.ConnectToDeploymentDirective) error {
-	if c.gatewayImpl == nil {
-		return errGatewayProviderUnavailable
+	impl, err := c.gatewayImplementation(ctx)
+	if err != nil {
+		return err
 	}
 
 	log := c.log.With("lid", directive.LeaseID)
@@ -49,12 +65,12 @@ func (c *client) ConnectHostnameToDeployment(ctx context.Context, directive chos
 		"ns", ns,
 		"gateway_name", c.gatewayName,
 		"gateway_namespace", c.gatewayNamespace,
-		"implementation", c.gatewayImpl.Name())
+		"implementation", impl.Name())
 
 	config := gateway.HTTPRouteConfig{
 		GatewayName:      c.gatewayName,
 		GatewayNamespace: c.gatewayNamespace,
-		Provider:         c.gatewayImpl,
+		Provider:         impl,
 	}
 
 	return gateway.CreateOrUpdateHTTPRoute(ctx, c.dc, config, directive, httpRouteMetricsObserver{})

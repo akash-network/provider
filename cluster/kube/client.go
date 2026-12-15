@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"cosmossdk.io/log"
 	"github.com/prometheus/client_golang/prometheus"
@@ -78,6 +79,8 @@ type client struct {
 	kubeContentConfig *restclient.Config
 	gatewayName       string
 	gatewayNamespace  string
+	gatewayProvider   string
+	gatewayMu         sync.Mutex
 	gatewayImpl       gateway.GatewayProvider
 }
 
@@ -129,15 +132,6 @@ func NewClient(ctx context.Context, log log.Logger, ns string) (Client, error) {
 
 	gwCfg := fromctx.MustGatewayConfigFromCtx(ctx)
 
-	// provider-services does not render tenant routes (the hostname operator does),
-	// so a provider that cannot be resolved is logged rather than failing startup.
-	gatewayImpl, err := gateway.ResolveProvider(ctx, dc, gwCfg.Provider, gwCfg.Namespace, gwCfg.Name, log)
-	if err != nil {
-		log.Error("unable to resolve gateway provider", "gateway_provider", gwCfg.Provider, "err", err)
-	} else {
-		log.Info("initialized gateway provider", "gateway_provider", gatewayImpl.Name())
-	}
-
 	log.Info("initializing kube client",
 		"gateway_name", gwCfg.Name,
 		"gateway_namespace", gwCfg.Namespace,
@@ -153,7 +147,7 @@ func NewClient(ctx context.Context, log log.Logger, ns string) (Client, error) {
 		kubeContentConfig: kubecfg,
 		gatewayName:       gwCfg.Name,
 		gatewayNamespace:  gwCfg.Namespace,
-		gatewayImpl:       gatewayImpl,
+		gatewayProvider:   gwCfg.Provider,
 	}
 
 	return cl, nil
