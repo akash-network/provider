@@ -26,9 +26,21 @@ type reservation struct {
 	ipsConfirmed      bool
 	teeType           ctypes.TEEType
 	restoreErr        error
+	placedNodes       map[string]bool
 }
 
 var _ ctypes.Reservation = (*reservation)(nil)
+
+// Keep the last complete placement across failed replays. The inventory
+// service owns it independently of the scheduler settings sent with the bid.
+func (r *reservation) adjust(inv ctypes.Inventory, excluded map[string]bool, opts ...ctypes.InventoryOption) error {
+	selected := make(map[string]bool)
+	if err := inv.Adjust(r, append(opts, ctypes.WithNodeSelection(excluded, selected))...); err != nil {
+		return err
+	}
+	r.placedNodes = selected
+	return nil
+}
 
 func (r *reservation) OrderID() mtypes.OrderID {
 	return r.order

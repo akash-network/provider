@@ -237,6 +237,120 @@ func TestInventoryReservesRestoredSidecarBeforeDiscovery(t *testing.T) {
 	require.Equal(t, stored.ClusterParams(), res.ClusterParams())
 }
 
+func TestInventoryReplayAfterNodeLoss(t *testing.T) {
+	is := &inventoryService{
+		config: NewDefaultConfig(),
+		log:    logtest.New(),
+	}
+	state := &inventoryServiceState{
+		inventory: <-cinventory.NewNull(t.Context(), "original").ResultChan(),
+	}
+	bid := func(group dvbeta.GroupSpec) error {
+		ch := make(chan inventoryResponse, 1)
+		is.handleRequest(inventoryRequest{
+			order:     testutil.LeaseID(t).OrderID(),
+			resources: group,
+			ch:        ch,
+		}, state)
+		return (<-ch).err
+	}
+
+	group := makeGroupForInventoryTest(false, false, false)
+	large := dvbeta.GroupSpec{Resources: group.GetResourceUnits()}
+	require.NoError(t, bid(large))
+	small := teeOrderForInventoryTest()
+	small.Requirements.Attributes = nil
+
+	// Neither snapshot can fit the original 4000m bid. The remaining
+	// 900m is safe to offer only on a different node.
+	refresh := func(name string) {
+		source := cinventory.NewNull(t.Context(), name)
+		require.True(t, source.Commit(large))
+		state.inventory = <-source.ResultChan()
+		is.replayPending(state)
+	}
+	refresh("original")
+	require.ErrorIs(t, bid(small), ctypes.ErrInsufficientCapacity)
+	refresh("survivor")
+	require.NoError(t, bid(small))
+
+	// The original bid must still be charged when its node returns.
+	state.inventory = <-cinventory.NewNull(t.Context(), "original").ResultChan()
+	is.replayPending(state)
+	small.Resources[0].CPU.Units = rtypes.NewResourceValue(801)
+	require.ErrorIs(t, bid(small), ctypes.ErrInsufficientCapacity)
+	small.Resources[0].CPU.Units = rtypes.NewResourceValue(800)
+	require.NoError(t, bid(small))
+}
+
+func TestInventoryReplayMissingGPUOnRestore(t *testing.T) {
+	group := makeGroupForInventoryTest(false, false, false)
+	group.Services[0].Resources.GPU = &rtypes.GPU{
+		Units: rtypes.NewResourceValue(1),
+		Attributes: attrtypes.Attributes{
+			{Key: "vendor/nvidia/model/a100", Value: "true"},
+		},
+	}
+	gpu := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: &group,
+	}
+	ordinary := makeGroupForInventoryTest(false, false, false)
+	cpu := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: &ordinary,
+	}
+	inv, _ := startTEEInventory(t, &nullClient{}, gpu, cpu)
+	small := teeOrderForInventoryTest()
+	small.Requirements.Attributes = nil
+	small.Resources[0].CPU.Units = rtypes.NewResourceValue(901)
+	_, err := inv.reserve(testutil.LeaseID(t).OrderID(), small)
+	require.ErrorIs(t, err, ctypes.ErrInsufficientCapacity)
+	small.Resources[0].CPU.Units = rtypes.NewResourceValue(900)
+	_, err = inv.reserve(testutil.LeaseID(t).OrderID(), small)
+	require.NoError(t, err)
+	_, err = inv.lookup(gpu.LeaseID().OrderID(), &group)
+	require.NoError(t, err)
+}
+
+func TestInventoryReplayHoldsSharedStorageAfterNodeLoss(t *testing.T) {
+	is := &inventoryService{
+		config: NewDefaultConfig(),
+		log:    logtest.New(),
+	}
+	order := func(class string) dvbeta.GroupSpec {
+		group := teeOrderForInventoryTest()
+		group.Requirements.Attributes = nil
+		group.Resources[0].Storage[0].Attributes = attrtypes.Attributes{
+			{Key: "persistent", Value: "true"},
+			{Key: "class", Value: class},
+		}
+		return group
+	}
+	pending := newReservation(testutil.LeaseID(t).OrderID(), order("fast"))
+	pending.placedNodes = map[string]bool{"gone": true}
+	state := &inventoryServiceState{
+		inventory:    <-cinventory.NewNull(t.Context(), "survivor").ResultChan(),
+		reservations: []*reservation{pending},
+	}
+	is.replayPending(state)
+
+	// Isolate the service's shared pool check with a fitter that accepts
+	// either class. Only the pending reservation's class is off limits.
+	state.inventory = statusTestInventory{}
+	bid := func(class string) error {
+		ch := make(chan inventoryResponse, 1)
+		is.handleRequest(inventoryRequest{
+			order:     testutil.LeaseID(t).OrderID(),
+			resources: order(class),
+			ch:        ch,
+		}, state)
+		return (<-ch).err
+	}
+	require.ErrorIs(t, bid("fast"), ctypes.ErrInsufficientCapacity)
+	require.NoError(t, bid("standard"))
+}
+
 func TestInventoryRejectsBidsUntilPendingReservationsFit(t *testing.T) {
 	group := makeGroupForInventoryTest(false, false, false)
 	// The workload fits in the 31 GiB available, but its sidecar does not.

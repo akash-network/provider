@@ -526,6 +526,10 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 
 nodes:
 	for nodeIdx := range currInventory.Nodes {
+		name := currInventory.Nodes[nodeIdx].Name
+		if cfg.ExcludedNodes[name] {
+			continue
+		}
 		for i := len(resources) - 1; i >= 0; i-- {
 			adjustedGroup := false
 
@@ -548,6 +552,9 @@ nodes:
 				if !nStatus {
 					// cannot satisfy node-wide resources, try with next node
 					continue nodes
+				}
+				if cfg.SelectedNodes != nil {
+					cfg.SelectedNodes[name] = true
 				}
 
 				// at this point we expect all replicas of the same service to produce

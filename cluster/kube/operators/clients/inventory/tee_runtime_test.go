@@ -84,6 +84,19 @@ func TestReplayKeepsOfferedGPUAndInterconnect(t *testing.T) {
 	require.Zero(t, inv.Snapshot().Nodes[0].Resources.GPU.Quantity.Allocated.Value())
 }
 
+func TestAdjustSkipsHeldNodesAcrossReplicas(t *testing.T) {
+	inv := newInventory(interconnectGroupCluster(3))
+	selected := make(map[string]bool)
+	excluded := map[string]bool{"ic-a": true}
+	res := multipleReplicasGenReservations(500, 8, 2)
+	require.NoError(t, inv.Adjust(res, ctypes.WithNodeSelection(excluded, selected)))
+	require.Equal(t, map[string]bool{"ic-b": true, "ic-c": true}, selected)
+	nodes := inv.Snapshot().Nodes
+	require.Zero(t, nodes[0].Resources.GPU.Quantity.Allocated.Value())
+	require.Equal(t, int64(8), nodes[1].Resources.GPU.Quantity.Allocated.Value())
+	require.Equal(t, int64(8), nodes[2].Resources.GPU.Quantity.Allocated.Value())
+}
+
 func TestAdjustRejectsUnresolvedTEEPlatformBeforeInventoryMutation(t *testing.T) {
 	tests := []struct {
 		name     string

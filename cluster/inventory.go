@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -452,7 +453,8 @@ func updateReservationMetrics(reservations []*reservation) {
 
 type inventoryServiceState struct {
 	inventory    ctypes.Inventory
-	replayFailed bool
+	heldNodes    map[string]bool
+	heldStorage  map[string]bool
 	ipAddrUsage  cip.AddressUsage
 	reservations []*reservation
 }
@@ -575,16 +577,86 @@ func teeTypeFromClusterParams(cp interface{}) (ctypes.TEEType, error) {
 	return teeType, nil
 }
 
+// A restored lease may never have fit a snapshot in this process. Protect
+// nodes with compatible hardware until we can account for its placement.
+func holdCompatibleNodes(held map[string]bool, nodes inventoryV1.Nodes, group dtypes.ResourceGroup) {
+	for _, res := range group.GetResourceUnits() {
+		count := res.GPU.Units.Value()
+		attrs, gpuErr := cinventory.ParseGPUAttributes(res.GPU.Attributes)
+		for _, node := range nodes {
+			if ok, err := cinventory.CPUArchMatches(node.Resources.CPU.Info, res.CPU.Attributes); err == nil && !ok {
+				continue
+			}
+			if count > 0 && gpuErr == nil {
+				if _, _, ok := cinventory.MatchGPU(node.Resources.GPU.Info, attrs, count); !ok {
+					continue
+				}
+			}
+			held[node.Name] = true
+		}
+	}
+}
+
+func persistentClasses(group dtypes.ResourceGroup) []string {
+	var classes []string
+	for _, res := range group.GetResourceUnits() {
+		for _, volume := range res.Storage {
+			if attrs, err := cinventory.ParseStorageAttributes(volume.Attributes); err == nil && attrs.Persistent {
+				classes = append(classes, attrs.Class)
+			}
+		}
+	}
+	return classes
+}
+
+func (is *inventoryService) replayPending(state *inventoryServiceState) {
+	state.heldNodes = nil
+	state.heldStorage = nil
+	var nodes inventoryV1.Nodes
+	for _, r := range state.reservations {
+		if r.allocated {
+			continue
+		}
+		// Pending sidecars consume capacity even before platform discovery.
+		err := r.adjust(state.inventory, nil, ctypes.WithReservationReplay(r.teeType))
+		if err == nil {
+			continue
+		}
+		is.log.Error("adjust inventory for pending reservation", "oid", r.OrderID(), "err", err)
+
+		// Adjust is atomic. Keep the last placement off limits to new bids,
+		// but let other pending reservations replay against the full cluster.
+		if state.heldNodes == nil {
+			state.heldNodes = make(map[string]bool)
+			state.heldStorage = make(map[string]bool)
+		}
+		if len(r.placedNodes) > 0 {
+			maps.Copy(state.heldNodes, r.placedNodes)
+		} else {
+			if nodes == nil {
+				nodes = state.inventory.Snapshot().Nodes
+			}
+			holdCompatibleNodes(state.heldNodes, nodes, r.Resources())
+		}
+		// Persistent pools are shared even if the original node is gone.
+		for _, class := range persistentClasses(r.Resources()) {
+			state.heldStorage[class] = true
+		}
+	}
+}
+
 func (is *inventoryService) handleRequest(req inventoryRequest, state *inventoryServiceState) {
 	log := is.log.With("oid", req.order)
 
-	// A failed replay leaves the entire reservation out of this snapshot.
-	// Its apparent free capacity cannot safely back another bid.
-	if state.replayFailed {
-		log.Info("pending reservations do not fit the inventory snapshot")
-		inventoryRequestsCounter.WithLabelValues("reserve", "incomplete-inventory").Inc()
-		req.ch <- inventoryResponse{err: ctypes.ErrInsufficientCapacity}
-		return
+	if len(state.heldStorage) > 0 {
+		for _, class := range persistentClasses(req.resources) {
+			if state.heldStorage[class] {
+				log.Info("pending reservation needs storage class", "class", class)
+				inventoryRequestsCounter.WithLabelValues("reserve", "insufficient-capacity").Inc()
+				req.ch <- inventoryResponse{err: ctypes.ErrInsufficientCapacity}
+				return
+			}
+		}
 	}
 
 	if req.teeType.IsCC() && req.teePlatform == ctypes.TEEPlatformNone {
@@ -623,7 +695,7 @@ func (is *inventoryService) handleRequest(req inventoryRequest, state *inventory
 	}
 
 	reservation.teeType = req.teeType
-	err := state.inventory.Adjust(reservation, ctypes.WithTEEType(req.teeType), ctypes.WithTEEPlatform(req.teePlatform))
+	err := reservation.adjust(state.inventory, state.heldNodes, ctypes.WithTEEType(req.teeType), ctypes.WithTEEPlatform(req.teePlatform))
 	if err != nil {
 		log.Info("insufficient capacity for reservation")
 		inventoryRequestsCounter.WithLabelValues("reserve", "insufficient-capacity").Inc()
@@ -809,7 +881,7 @@ loop:
 				is.log.Info("removing reservation", "oid", res.OrderID())
 
 				state.reservations = append(state.reservations[:idx], state.reservations[idx+1:]...)
-				if state.replayFailed {
+				if state.heldNodes != nil {
 					refreshPending()
 				}
 				// reclaim availableExternalPorts if unreserving allocated resources
@@ -874,18 +946,7 @@ loop:
 				is.log.Error("unable to dump cluster inventory", "err", err)
 			}
 
-			// readjust inventory accordingly with pending leases
-			state.replayFailed = false
-			for _, r := range state.reservations {
-				if r.allocated {
-					continue
-				}
-				// Pending sidecars consume capacity even before platform discovery.
-				if err := state.inventory.Adjust(r, ctypes.WithReservationReplay(r.teeType)); err != nil {
-					state.replayFailed = true
-					is.log.Error("adjust inventory for pending reservation", "oid", r.OrderID(), "err", err)
-				}
-			}
+			is.replayPending(state)
 
 			trySignal()
 		case run := <-runch:
