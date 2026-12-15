@@ -12,6 +12,11 @@ defaults:
   run:
     shell: bash
 
+# Jobs here build and run code from the pull request, so they get a read-only
+# token. publish-gates-summary, which runs no such code, asks for more itself.
+permissions:
+  contents: read
+
 jobs:
   # The e2e suites are split into shards that run in parallel, each on its own
   # core-e2e runner and kind cluster. The E2E_SHARDS repository variable sets
@@ -79,15 +84,30 @@ jobs:
           if-no-files-found: error
 
   e2e:
-    name: e2e (shard ${{ matrix.shard }}/${{ needs.plan.outputs.total }})
+    name: ${{ matrix.suite == 'provider-gates' && 'e2e (provider-gates)' || format('e2e (shard {0}/{1})', matrix.shard, needs.plan.outputs.total) }}
     needs:
       - plan
       - build-image
     runs-on: core-e2e
+    # Test execution runs with a read-only token. Publishing the workload-health
+    # comment needs pull-requests: write, so it lives in a separate job (below)
+    # that runs no test code.
+    permissions:
+      contents: read
+    # The provider-gates leg is non-blocking while it earns trust: its failure
+    # does not fail this job, so it does not fail the crd-e2e required check.
+    continue-on-error: ${{ matrix.suite == 'provider-gates' }}
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+        # One more leg, on its own runner and kind cluster, runs the provider
+        # workload-disruption gates instead of a shard of the e2e suites. They
+        # restart and swap the provider, so they cannot share a cluster with
+        # the suites.
+        include:
+          - shard: gates
+            suite: provider-gates
     env:
       KIND_NAME: kube
     steps:
@@ -265,6 +285,7 @@ jobs:
         working-directory: ${{ env.GOPATH }}/src/github.com/akash-network/provider
         run: cat "$GITHUB_WORKSPACE/env_run.backup" > "$GITHUB_ENV"
       - name: Run E2E Tests
+        if: matrix.suite != 'provider-gates'
         working-directory: ${{ env.GOPATH }}/src/github.com/akash-network/provider
         env:
           E2E_SHARD_INDEX: ${{ matrix.shard }}
@@ -274,7 +295,7 @@ jobs:
           make test-e2e-integration 2>&1 | tee "$RUNNER_TEMP/e2e.log"
       - name: Report suite durations
         # feeds the suite estimates in integration/e2e_test.go
-        if: always()
+        if: always() && matrix.suite != 'provider-gates'
         env:
           SHARD: ${{ matrix.shard }}
           TOTAL: ${{ needs.plan.outputs.total }}
@@ -292,6 +313,40 @@ jobs:
               echo "No suite results, see the Run E2E Tests step."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run provider disruption gates
+        if: matrix.suite == 'provider-gates'
+        working-directory: ${{ env.GOPATH }}/src/github.com/akash-network/provider
+        env:
+          # Deploy with the PR's base version, recover with the candidate, so the
+          # upgrade gate is a genuine cross-version test. Empty on push/cron, where
+          # the gate falls back to HEAD (a same-code mechanism check).
+          PROVIDER_UPGRADE_BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -o pipefail
+          make test-e2e-provider-gates 2>&1 | tee "$RUNNER_TEMP/provider-gates.log"
+      - name: Render workload health summary
+        # Shown in the job summary (always, including push/cron with no PR) and handed
+        # to the publish job via an artifact so this read-only job never needs the
+        # write token.
+        if: always() && matrix.suite == 'provider-gates'
+        working-directory: ${{ env.GOPATH }}/src/github.com/akash-network/provider
+        env:
+          # Same value as the gates step: empty on push/cron, where the upgrade gate
+          # swaps to a binary built from the same code and the table says so.
+          PROVIDER_UPGRADE_BASE_REF: ${{ github.event.pull_request.base.sha }}
+        run: |
+          bash script/provider-gates-summary.sh "$RUNNER_TEMP/provider-gates.log" \
+            > "$RUNNER_TEMP/provider-gates-summary.md"
+          cat "$RUNNER_TEMP/provider-gates-summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload workload health summary
+        if: always() && matrix.suite == 'provider-gates' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: provider-gates-summary
+          path: ${{ runner.temp }}/provider-gates-summary.md
+          retention-days: 1
+          # Immutable per run; allow "re-run failed jobs" to replace it instead of 409.
+          overwrite: true
       - name: Print operator inventory logs
         if: always()
         working-directory: ${{ env.GOPATH }}/src/github.com/akash-network/provider/_run/kube
@@ -336,4 +391,47 @@ jobs:
           if [[ "$PLAN" != success || "$BUILD" != success || "$E2E" != success ]]; then
             echo "::error::e2e did not pass (plan: $PLAN, build-image: $BUILD, e2e: $E2E)"
             exit 1
+          fi
+
+  # Publishing the workload-health comment is the only step that needs a write-scoped
+  # token, so it runs in its own job that executes no test code, consuming the summary
+  # the provider-gates leg produced as an artifact.
+  publish-gates-summary:
+    name: Publish workload health comment
+    needs: e2e
+    # Same-repo PRs only: a fork PR's GITHUB_TOKEN is read-only regardless of the
+    # permissions block, so it cannot comment. Forks still see the table in the job
+    # summary; skipping here avoids a guaranteed 403 failure.
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download workload health summary
+        id: download
+        uses: actions/download-artifact@v4
+        with:
+          name: provider-gates-summary
+          path: gates-summary
+        continue-on-error: true
+      - name: Post workload impact to PR
+        # One sticky comment per PR, updated in place. gh api --paginate walks every
+        # comment page, so the marker is found even on long PRs (>100 comments).
+        if: hashFiles('gates-summary/provider-gates-summary.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          marker='<!-- provider-gates-summary -->'
+          body=$(printf '%s\n%s\n' "$marker" "$(cat gates-summary/provider-gates-summary.md)")
+          # `|| true` so head closing the pipe early does not SIGPIPE-fail gh under
+          # the workflow's `set -eo pipefail`.
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1 || true)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -f body="$body" >/dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
           fi
