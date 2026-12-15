@@ -45,3 +45,10 @@ func TestWatchEventsIgnoresShutdown(t *testing.T) {
 	require.NoError(t, watchEvents(ctx, &stubEventsService{done: make(chan struct{})}))
 	require.NoError(t, watchEvents(ctx, stoppedEventsService(nil)))
 }
+
+func TestReplayStartHeight(t *testing.T) {
+	require.Equal(t, int64(9400), replayStartHeight(10000, 1, 600))
+	require.Equal(t, int64(9899), replayStartHeight(10000, 9900, 600))
+	require.Equal(t, int64(0), replayStartHeight(100, 1, 600))
+	require.Equal(t, int64(10000), replayStartHeight(10000, 1, 0))
+}

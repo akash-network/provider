@@ -245,6 +245,11 @@ func addRunFlags(cmd *cobra.Command) error {
 		return err
 	}
 
+	cmd.Flags().Uint(FlagEventsReplayBlocks, 600, "number of blocks of chain events to replay at startup, about an hour by default. 0 replays none")
+	if err := viper.BindPFlag(FlagEventsReplayBlocks, cmd.Flags().Lookup(FlagEventsReplayBlocks)); err != nil {
+		return err
+	}
+
 	cmd.Flags().Uint(FlagMonitorMaxRetries, 40, "max count of status retries before closing the lease. defaults to 40")
 	if err := viper.BindPFlag(FlagMonitorMaxRetries, cmd.Flags().Lookup(FlagMonitorMaxRetries)); err != nil {
 		return err

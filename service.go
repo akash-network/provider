@@ -86,7 +86,7 @@ func NewService(ctx context.Context,
 		return nil, err
 	}
 
-	bidengineSvc, err := bidengine.NewService(ctx, cl, session, clusterSvc, bus, waiter, bidengine.Config{
+	bidengineSvc, err := bidengine.NewService(ctx, session, clusterSvc, bus, waiter, bidengine.Config{
 		PricingStrategy:   cfg.BidPricingStrategy,
 		Deposit:           cfg.BidDeposit,
 		BidTimeout:        cfg.BidTimeout,
