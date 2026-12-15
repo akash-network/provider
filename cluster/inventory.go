@@ -452,6 +452,7 @@ func updateReservationMetrics(reservations []*reservation) {
 
 type inventoryServiceState struct {
 	inventory    ctypes.Inventory
+	replayFailed bool
 	ipAddrUsage  cip.AddressUsage
 	reservations []*reservation
 }
@@ -577,6 +578,15 @@ func teeTypeFromClusterParams(cp interface{}) (ctypes.TEEType, error) {
 func (is *inventoryService) handleRequest(req inventoryRequest, state *inventoryServiceState) {
 	log := is.log.With("oid", req.order)
 
+	// A failed replay leaves the entire reservation out of this snapshot.
+	// Its apparent free capacity cannot safely back another bid.
+	if state.replayFailed {
+		log.Info("pending reservations do not fit the inventory snapshot")
+		inventoryRequestsCounter.WithLabelValues("reserve", "incomplete-inventory").Inc()
+		req.ch <- inventoryResponse{err: ctypes.ErrInsufficientCapacity}
+		return
+	}
+
 	if req.teeType.IsCC() && req.teePlatform == ctypes.TEEPlatformNone {
 		log.Info("TEE platform unresolved", "tee_type", req.teeType)
 		inventoryRequestsCounter.WithLabelValues("reserve", "unresolved-tee-platform").Inc()
@@ -677,6 +687,16 @@ func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservat
 
 	invupch := make(chan ctypes.Inventory, 1)
 
+	// Rebuild from the unadjusted snapshot unless a newer one is queued.
+	refreshPending := func() {
+		if currinv != nil {
+			select {
+			case invupch <- currinv:
+			default:
+			}
+		}
+	}
+
 	invch := is.clients.inventory.ResultChan()
 	var reservech <-chan inventoryRequest
 
@@ -742,12 +762,7 @@ loop:
 							"group_name", res.Resources().GetName(),
 							"allocated", res.allocated)
 
-						if currinv != nil {
-							select {
-							case invupch <- currinv:
-							default:
-							}
-						}
+						refreshPending()
 					}
 
 					break
@@ -794,6 +809,9 @@ loop:
 				is.log.Info("removing reservation", "oid", res.OrderID())
 
 				state.reservations = append(state.reservations[:idx], state.reservations[idx+1:]...)
+				if state.replayFailed {
+					refreshPending()
+				}
 				// reclaim availableExternalPorts if unreserving allocated resources
 				if res.allocated {
 					is.availableExternalPorts += reservationCountEndpoints(res)
@@ -857,12 +875,14 @@ loop:
 			}
 
 			// readjust inventory accordingly with pending leases
+			state.replayFailed = false
 			for _, r := range state.reservations {
 				if r.allocated {
 					continue
 				}
 				// Pending sidecars consume capacity even before platform discovery.
 				if err := state.inventory.Adjust(r, ctypes.WithReservationReplay(r.teeType)); err != nil {
+					state.replayFailed = true
 					is.log.Error("adjust inventory for pending reservation", "oid", r.OrderID(), "err", err)
 				}
 			}

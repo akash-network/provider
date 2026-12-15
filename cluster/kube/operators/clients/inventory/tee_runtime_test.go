@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	attrtypes "pkg.akt.dev/go/node/types/attributes/v1"
 	"pkg.akt.dev/go/node/types/unit"
 
 	"github.com/akash-network/provider/cluster/kube/builder"
@@ -41,6 +42,44 @@ func TestReplayReservesTEESidecarsWithoutSelectingRuntime(t *testing.T) {
 			require.Equal(t, inv.Snapshot(), live.Snapshot())
 		})
 	}
+}
+
+func TestReplayKeepsOfferedGPUAndInterconnect(t *testing.T) {
+	cluster := interconnectGroupCluster(2)
+	first := &cluster.Nodes[0].Resources
+	for i := range first.GPU.Info {
+		first.GPU.Info[i].Name = "t4"
+	}
+	first.CPU.Quantity.Allocated.SetMilli(first.CPU.Quantity.Allocatable.MilliValue())
+	cluster.Nodes[1].Resources.GPU.Quantity.Allocated.Set(7)
+	res := multipleReplicasGenReservations(500, 1, 1)
+	res.resources.Resources[0].GPU.Attributes = attrtypes.Attributes{
+		{Key: "vendor/nvidia/model/*", Value: "true"},
+		{Key: AttributeGPUInterconnectGroupKey, Value: "auto"},
+	}
+	require.NoError(t, newInventory(cluster).Adjust(res))
+	params := res.ClusterParams().(crd.ReservationClusterSettings)
+	require.Equal(t, "a100", params[1].Resources.GPU.Model)
+
+	// Freeing CPU on the earlier T4 node must not move the A100 offer.
+	first.CPU.Quantity.Allocated.SetMilli(0)
+	inv := newInventory(cluster)
+	require.NoError(t, inv.Adjust(res, ctypes.WithReservationReplay(ctypes.TEETypeNone)))
+	nodes := inv.Snapshot().Nodes
+	require.Zero(t, nodes[0].Resources.GPU.Quantity.Allocated.Value())
+	require.Equal(t, int64(8), nodes[1].Resources.GPU.Quantity.Allocated.Value())
+	require.Equal(t, int64(1), nodes[1].Resources.GPUInterconnect.Allocated.Value())
+	require.ErrorIs(t, inv.Adjust(multipleReplicasGenReservations(500, 1, 1)), ctypes.ErrInsufficientCapacity)
+	require.Equal(t, "vendor/nvidia/model/a100", res.GetAllocatedResources()[0].GPU.Attributes[0].Key)
+
+	// Even another A100 must expose the originally selected interconnect.
+	for i := range first.GPU.Info {
+		first.GPU.Info[i].Name = "a100"
+	}
+	cluster.Nodes[0].Capabilities.InterconnectFabric = "roce"
+	inv = newInventory(cluster)
+	require.NoError(t, inv.Adjust(res, ctypes.WithReservationReplay(ctypes.TEETypeNone)))
+	require.Zero(t, inv.Snapshot().Nodes[0].Resources.GPU.Quantity.Allocated.Value())
 }
 
 func TestAdjustRejectsUnresolvedTEEPlatformBeforeInventoryMutation(t *testing.T) {

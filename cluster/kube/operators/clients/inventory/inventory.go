@@ -3,12 +3,12 @@ package inventory
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 	inventoryV1 "pkg.akt.dev/go/inventory/v1"
-	dvbeta "pkg.akt.dev/go/node/deployment/v1beta4"
 	attrtypes "pkg.akt.dev/go/node/types/attributes/v1"
 	rtypes "pkg.akt.dev/go/node/types/resources/v1beta4"
 
@@ -116,6 +116,7 @@ func (inv *inventory) tryAdjust(
 	res *rtypes.Resources,
 	teeType ctypes.TEEType,
 	ccRuntimeClass builder.RuntimeClass,
+	offered *crd.SchedulerParams,
 	requiredFabric string,
 	requiresInterconnect bool,
 	interconnectGroup string,
@@ -155,6 +156,12 @@ func (inv *inventory) tryAdjust(
 	}
 
 	if !tryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams, teeType, ccRuntimeClass) {
+		return nil, false, true
+	}
+
+	// The same GPU model can be attached to a different interconnect.
+	// Replay must satisfy the node selectors and device requests in the bid.
+	if offered != nil && !reflect.DeepEqual(offered.Resources, sparams.Resources) {
 		return nil, false, true
 	}
 
@@ -429,23 +436,18 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 		return err
 	}
 
-	origResources := reservation.Resources().GetResourceUnits()
-	resources := make(dvbeta.ResourceUnits, 0, len(origResources))
-	adjustedResources := make(dvbeta.ResourceUnits, 0, len(origResources))
-
-	for _, res := range origResources {
-		resources = append(resources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
-
-		adjustedResources = append(adjustedResources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
+	origResources, adjustedResources, err := cinventory.AdjustmentResources(reservation, cfg.Replay)
+	if err != nil {
+		return err
 	}
+	// Only the remaining counts change as replicas are placed.
+	resources := slices.Clone(origResources)
 
 	cparams := make(crd.ReservationClusterSettings)
+	var offered crd.ReservationClusterSettings
+	if cfg.Replay && len(reservation.GetAllocatedResources()) != 0 {
+		offered, _ = reservation.ClusterParams().(crd.ReservationClusterSettings)
+	}
 
 	currInventory := inv.sanitizedDup()
 
@@ -500,7 +502,10 @@ nodes:
 			}
 
 			for ; resources[i].Count > 0; resources[i].Count-- {
-				sparams, nStatus, cStatus := currInventory.tryAdjust(nodeIdx, adjusted, cfg.TEEType, ccRuntimeClass, requiredFabric, requiresInterconnect[i], interconnectGroup[i], groupClaims)
+				sparams, nStatus, cStatus := currInventory.tryAdjust(
+					nodeIdx, adjusted, cfg.TEEType, ccRuntimeClass, offered[adjusted.ID],
+					requiredFabric, requiresInterconnect[i], interconnectGroup[i], groupClaims,
+				)
 				if !cStatus {
 					// cannot satisfy cluster-wide resources, stop lookup
 					break nodes

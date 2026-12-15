@@ -14,6 +14,7 @@ import (
 	dvbeta "pkg.akt.dev/go/node/deployment/v1beta4"
 	attrtypes "pkg.akt.dev/go/node/types/attributes/v1"
 	rtypes "pkg.akt.dev/go/node/types/resources/v1beta4"
+	"pkg.akt.dev/go/node/types/unit"
 	"pkg.akt.dev/go/testutil"
 	"pkg.akt.dev/go/util/pubsub"
 
@@ -234,6 +235,35 @@ func TestInventoryReservesRestoredSidecarBeforeDiscovery(t *testing.T) {
 	res, err := inv.lookup(stored.LeaseID().OrderID(), stored.ManifestGroup())
 	require.NoError(t, err)
 	require.Equal(t, stored.ClusterParams(), res.ClusterParams())
+}
+
+func TestInventoryRejectsBidsUntilPendingReservationsFit(t *testing.T) {
+	group := makeGroupForInventoryTest(false, false, false)
+	// The workload fits in the 31 GiB available, but its sidecar does not.
+	group.Services[0].Resources.Memory.Quantity = rtypes.NewResourceValue(31*unit.Gi - 96*unit.Mi)
+	stored := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: &group,
+		CParams: crd.ReservationClusterSettings{
+			1: {TEEType: "cpu-gpu"},
+		},
+	}
+	inv, _ := startTEEInventory(t, &nullClient{}, stored)
+	ordinary := teeOrderForInventoryTest()
+	ordinary.Requirements.Attributes = nil
+	order := testutil.LeaseID(t).OrderID()
+	_, err := inv.reserve(order, ordinary)
+	require.ErrorIs(t, err, ctypes.ErrInsufficientCapacity)
+	_, err = inv.lookup(stored.LeaseID().OrderID(), &group)
+	require.NoError(t, err)
+
+	// Releasing the failed reservation must unblock bids even if the
+	// inventory operator never publishes another snapshot.
+	require.NoError(t, inv.unreserve(stored.LeaseID().OrderID()))
+	require.Eventually(t, func() bool {
+		_, err := inv.reserve(order, ordinary)
+		return err == nil
+	}, 3*time.Second, 10*time.Millisecond)
 }
 
 func TestInventoryRestoresInvalidTEEWithoutLosingCapacity(t *testing.T) {

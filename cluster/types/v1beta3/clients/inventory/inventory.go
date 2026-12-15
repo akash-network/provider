@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"golang.org/x/sync/errgroup"
@@ -488,6 +489,34 @@ func RuntimeClassForAdjustment(cfg *ctypes.InventoryOptions) (builder.RuntimeCla
 	return builder.RuntimeClassForTEEType(cfg.TEEType, cfg.TEEPlatform)
 }
 
+// AdjustmentResources keeps the original placement hints separate from the
+// mutable resources used for fitting. An outstanding bid has a concrete GPU
+// offer. A lease restored from its manifest may have no offer to replay.
+func AdjustmentResources(reservation ctypes.ReservationGroup, replay bool) (dvbeta.ResourceUnits, dvbeta.ResourceUnits, error) {
+	requested := reservation.Resources().GetResourceUnits()
+	selected := requested
+	if replay {
+		if allocated := reservation.GetAllocatedResources(); len(allocated) != 0 {
+			selected = allocated
+		}
+	}
+
+	if len(selected) != len(requested) {
+		return nil, nil, ctypes.ErrGroupResourceMismatch
+	}
+	adjusted := make(dvbeta.ResourceUnits, len(selected))
+	for i, res := range selected {
+		if res.ID != requested[i].ID || res.Count != requested[i].Count {
+			return nil, nil, ctypes.ErrGroupResourceMismatch
+		}
+		adjusted[i] = dvbeta.ResourceUnit{
+			Resources: res.Resources.Dup(),
+			Count:     res.Count,
+		}
+	}
+	return requested, adjusted, nil
+}
+
 func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes.InventoryOption) error {
 	cfg := &ctypes.InventoryOptions{}
 	for _, opt := range opts {
@@ -499,21 +528,12 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 		return err
 	}
 
-	origResources := reservation.Resources().GetResourceUnits()
-	resources := make(dvbeta.ResourceUnits, 0, len(origResources))
-	adjustedResources := make(dvbeta.ResourceUnits, 0, len(origResources))
-
-	for _, res := range origResources {
-		resources = append(resources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
-
-		adjustedResources = append(adjustedResources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
+	origResources, adjustedResources, err := AdjustmentResources(reservation, cfg.Replay)
+	if err != nil {
+		return err
 	}
+	// Only the remaining counts change as replicas are placed.
+	resources := slices.Clone(origResources)
 
 	cparams := make(crd.ReservationClusterSettings)
 
