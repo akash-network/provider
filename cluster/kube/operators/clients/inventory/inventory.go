@@ -9,7 +9,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 	inventoryV1 "pkg.akt.dev/go/inventory/v1"
-	attrtypes "pkg.akt.dev/go/node/types/attributes/v1"
 	rtypes "pkg.akt.dev/go/node/types/resources/v1beta4"
 
 	"github.com/akash-network/provider/cluster/kube/builder"
@@ -102,9 +101,6 @@ func sanitizeQuantity(quantity *resource.Quantity) {
 // It returns two boolean values. First indicates if node-wide resources satisfy (true) requirements
 // Seconds indicates if cluster-wide resources satisfy (true) requirements
 //
-// teeType/ccRuntimeClass carry the validated confidential-compute selection
-// through to tryAdjustGPU.
-//
 // requiredFabric is the placement-level interconnect fabric pin extracted by the
 // caller from `Reservation.Resources()` via PlacementRequiredFabric. Empty
 // string means no fabric pin (any interconnect fabric satisfies the bid); a
@@ -147,7 +143,7 @@ func (inv *inventory) tryAdjust(
 		return nil, false, true
 	}
 
-	// tryAdjustInterconnect before tryAdjustGPU so the interconnect stamp lands even if
+	// tryAdjustInterconnect before TryAdjustGPU so the interconnect stamp lands even if
 	// GPU adjust is about to clobber res.GPU.Attributes. We rely on the
 	// caller's `requiresInterconnect` flag (pulled from the pristine resource)
 	// rather than re-reading attributes here — see the helper's doc.
@@ -155,8 +151,12 @@ func (inv *inventory) tryAdjust(
 		return nil, false, true
 	}
 
-	if !tryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams, teeType, ccRuntimeClass) {
+	if !cinventory.TryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams) {
 		return nil, false, true
+	}
+
+	if !teeType.IsCC() && sparams.Resources != nil && sparams.Resources.GPU != nil && sparams.Resources.GPU.Vendor == builder.GPUVendorNvidia {
+		sparams.RuntimeClass = runtimeClassNvidia
 	}
 
 	// The same GPU model can be attached to a different interconnect.
@@ -216,12 +216,8 @@ func (inv *inventory) tryAdjust(
 		}
 	}
 
-	// Confidential compute: set runtime class for CPU-only CC (GPU path
-	// sets it in tryAdjustGPU) and reserve sidecar resources.
 	if teeType.IsCC() {
-		if sparams.RuntimeClass == "" {
-			sparams.RuntimeClass = ccRuntimeClass
-		}
+		sparams.RuntimeClass = ccRuntimeClass
 
 		sidecarCPU := rtypes.NewResourceValue(uint64(builder.SidecarCPULimitMillicores))
 		if !nd.Resources.CPU.Quantity.SubMilliNLZ(sidecarCPU) {
@@ -270,91 +266,6 @@ func tryAdjustCPU(rp *inventoryV1.CPU, res *rtypes.CPU) bool {
 	return rp.Quantity.SubMilliNLZ(res.Units)
 }
 
-func tryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerParams, teeType ctypes.TEEType, ccRuntimeClass builder.RuntimeClass) bool {
-	reqCnt := res.Units.Value()
-
-	if reqCnt == 0 {
-		return true
-	}
-
-	if rp.Quantity.Available().Value() == 0 {
-		return false
-	}
-
-	attrs, err := cinventory.ParseGPUAttributes(res.Attributes)
-	if err != nil {
-		return false
-	}
-
-	for _, info := range rp.Info {
-		models, exists := attrs[info.Vendor]
-		if !exists {
-			continue
-		}
-
-		attr, exists := models.ExistsOrWildcard(info.Name)
-		if !exists {
-			continue
-		}
-
-		if attr != nil {
-			if (attr.RAM != "") && (attr.RAM != info.MemorySize) {
-				continue
-			}
-
-			if (attr.Interface != "") && (attr.Interface != ctypes.FilterGPUInterface(info.Interface)) {
-				continue
-			}
-		}
-
-		reqCnt--
-
-		if reqCnt == 0 {
-			vendor := strings.ToLower(info.Vendor)
-
-			if !rp.Quantity.SubNLZ(res.Units) {
-				return false
-			}
-
-			sParamsEnsureGPU(sparams)
-			sparams.Resources.GPU.Vendor = vendor
-			sparams.Resources.GPU.Model = info.Name
-
-			if teeType.IsCC() {
-				sparams.RuntimeClass = ccRuntimeClass
-			} else {
-				switch vendor {
-				case builder.GPUVendorNvidia:
-					sparams.RuntimeClass = runtimeClassNvidia
-				default:
-				}
-			}
-
-			key := fmt.Sprintf("vendor/%s/model/%s", vendor, info.Name)
-			if attr != nil {
-				if attr.RAM != "" {
-					key = fmt.Sprintf("%s/ram/%s", key, attr.RAM)
-				}
-
-				if attr.Interface != "" {
-					key = fmt.Sprintf("%s/interface/%s", key, attr.Interface)
-				}
-			}
-
-			res.Attributes = attrtypes.Attributes{
-				{
-					Key:   key,
-					Value: "true",
-				},
-			}
-
-			return true
-		}
-	}
-
-	return false
-}
-
 // tryAdjustInterconnect pins one interconnect HCA per GPU unit (the locked 1:1 invariant)
 // when the per-resource opt-in `gpu.attributes.interconnect=true` is set, and
 // stamps the SchedulerParams the workload builder later turns into a
@@ -375,7 +286,7 @@ func tryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerPa
 // true when res.GPU is non-nil with the interconnect=true attribute. The
 // chain-SDK SDL parser additionally rejects gpu.units==0 with interconnect=true.
 // tryAdjustInterconnect takes `required` as an explicit bool instead of
-// re-reading res.GPU.Attributes because tryAdjustGPU clobbers
+// re-reading res.GPU.Attributes because TryAdjustGPU clobbers
 // res.Attributes on the FIRST replica's pass (replaces the attribute
 // slice with a single synthesized vendor entry). On replica 2+, the
 // adjusted dup is taken from the already-clobbered slice, so a
@@ -457,7 +368,7 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 	requiredFabric, _ := PlacementRequiredFabric(reservation.Resources())
 
 	// Per-resource interconnect opt-in flag + group label, both from one
-	// attribute walk. Read from origResources because tryAdjustGPU mutates
+	// attribute walk. Read from origResources because TryAdjustGPU mutates
 	// res.GPU.Attributes on each pass, dropping the interconnect opt-in.
 	// For services with count > 1 the second-and-later replica's adjusted
 	// slice is a Dup of the already-clobbered state, so re-reading
@@ -647,14 +558,6 @@ func (inv *inventory) Metrics() inventoryV1.Metrics {
 	}
 
 	return ret
-}
-
-func sParamsEnsureGPU(sparams *crd.SchedulerParams) {
-	sParamsEnsureResources(sparams)
-
-	if sparams.Resources.GPU == nil {
-		sparams.Resources.GPU = &crd.SchedulerResourceGPU{}
-	}
 }
 
 func sParamsEnsureResources(sparams *crd.SchedulerParams) {

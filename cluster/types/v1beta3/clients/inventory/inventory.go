@@ -292,7 +292,7 @@ func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.
 		return nil, false, true
 	}
 
-	if !tryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams, teeType, ccRuntimeClass) {
+	if !TryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams) {
 		return nil, false, true
 	}
 
@@ -347,12 +347,8 @@ func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.
 		}
 	}
 
-	// Confidential compute: set runtime class for CPU-only CC (GPU path
-	// sets it in tryAdjustGPU) and reserve sidecar resources.
 	if teeType.IsCC() {
-		if sparams.RuntimeClass == "" {
-			sparams.RuntimeClass = ccRuntimeClass
-		}
+		sparams.RuntimeClass = ccRuntimeClass
 
 		sidecarCPU := rtypes.NewResourceValue(uint64(builder.SidecarCPULimitMillicores))
 		if !nd.Resources.CPU.Quantity.SubMilliNLZ(sidecarCPU) {
@@ -389,82 +385,71 @@ func tryAdjustCPU(rp *inventoryV1.CPU, res *rtypes.CPU) bool {
 	return rp.Quantity.SubMilliNLZ(res.Units)
 }
 
-func tryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerParams, teeType ctypes.TEEType, ccRuntimeClass builder.RuntimeClass) bool {
-	reqCnt := res.Units.Value()
+// MatchGPU finds enough devices for one concrete vendor and model. A wildcard
+// allows a choice of models, but the offer can name only one of them.
+func MatchGPU(devices inventoryV1.GPUInfoS, attrs GPUAttributes, count uint64) (inventoryV1.GPUInfo, *GPUModelAttributes, bool) {
+	type model struct {
+		vendor string
+		name   string
+	}
+	matches := make(map[model]uint64)
+	for _, info := range devices {
+		attr, ok := attrs[info.Vendor].ExistsOrWildcard(info.Name)
+		if !ok {
+			continue
+		}
+		if attr != nil {
+			if attr.RAM != "" && attr.RAM != info.MemorySize {
+				continue
+			}
+			if attr.Interface != "" && attr.Interface != ctypes.FilterGPUInterface(info.Interface) {
+				continue
+			}
+		}
 
-	if reqCnt == 0 {
+		key := model{vendor: info.Vendor, name: info.Name}
+		matches[key]++
+		if matches[key] == count {
+			return info, attr, true
+		}
+	}
+	return inventoryV1.GPUInfo{}, nil, false
+}
+
+// TryAdjustGPU deducts a replayable GPU allocation and records the chosen
+// model, retaining any memory and interface constraints from the order.
+func TryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerParams) bool {
+	if res.Units.Value() == 0 {
 		return true
 	}
-
 	if rp.Quantity.Available().Value() == 0 {
 		return false
 	}
-
 	attrs, err := ParseGPUAttributes(res.Attributes)
 	if err != nil {
 		return false
 	}
-
-	for _, info := range rp.Info {
-		models, exists := attrs[info.Vendor]
-		if !exists {
-			continue
-		}
-
-		attr, exists := models.ExistsOrWildcard(info.Name)
-		if !exists {
-			continue
-		}
-
-		if attr != nil {
-			if (attr.RAM != "") && (attr.RAM != info.MemorySize) {
-				continue
-			}
-
-			if (attr.Interface != "") && (attr.Interface != info.Interface) {
-				continue
-			}
-		}
-
-		reqCnt--
-		if reqCnt == 0 {
-			vendor := strings.ToLower(info.Vendor)
-
-			if !rp.Quantity.SubNLZ(res.Units) {
-				return false
-			}
-
-			sParamsEnsureGPU(sparams)
-			sparams.Resources.GPU.Vendor = vendor
-			sparams.Resources.GPU.Model = info.Name
-
-			if teeType.IsCC() {
-				sparams.RuntimeClass = ccRuntimeClass
-			}
-
-			key := fmt.Sprintf("vendor/%s/model/%s", vendor, info.Name)
-			if attr != nil {
-				if attr.RAM != "" {
-					key = fmt.Sprintf("%s/ram/%s", key, attr.RAM)
-				}
-
-				if attr.Interface != "" {
-					key = fmt.Sprintf("%s/interface/%s", key, attr.Interface)
-				}
-			}
-
-			res.Attributes = attrtypes.Attributes{
-				{
-					Key:   key,
-					Value: "true",
-				},
-			}
-
-			return true
-		}
+	info, attr, ok := MatchGPU(rp.Info, attrs, res.Units.Value())
+	if !ok || !rp.Quantity.SubNLZ(res.Units) {
+		return false
 	}
 
-	return false
+	vendor := strings.ToLower(info.Vendor)
+	sParamsEnsureGPU(sparams)
+	sparams.Resources.GPU.Vendor = vendor
+	sparams.Resources.GPU.Model = info.Name
+
+	key := fmt.Sprintf("vendor/%s/model/%s", vendor, info.Name)
+	if attr != nil {
+		if attr.RAM != "" {
+			key = fmt.Sprintf("%s/ram/%s", key, attr.RAM)
+		}
+		if attr.Interface != "" {
+			key = fmt.Sprintf("%s/interface/%s", key, attr.Interface)
+		}
+	}
+	res.Attributes = attrtypes.Attributes{{Key: key, Value: "true"}}
+	return true
 }
 
 func tryAdjustEphemeralStorage(rp *inventoryV1.ResourcePair, res *rtypes.Storage) bool {

@@ -4,7 +4,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/resource"
 
+	inventoryV1 "pkg.akt.dev/go/inventory/v1"
 	attrtypes "pkg.akt.dev/go/node/types/attributes/v1"
 	"pkg.akt.dev/go/node/types/unit"
 
@@ -101,6 +103,50 @@ func TestAdjustRejectsUnresolvedTEEPlatformBeforeInventoryMutation(t *testing.T)
 			)
 			require.ErrorContains(t, err, "unsupported TEE platform")
 			require.Equal(t, before, inv.Dup())
+		})
+	}
+}
+
+func TestWildcardGPUOfferReplaysOnUnchangedNode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		models []string
+		fits   bool
+	}{
+		{name: "mixed pair", models: []string{"t4", "a100"}},
+		{name: "matching pair", models: []string{"a100", "a100"}, fits: true},
+		{name: "non-adjacent pair", models: []string{"a100", "t4", "a100"}, fits: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := interconnectGroupCluster(1)
+			res := multipleReplicasGenReservations(500, 2, 1)
+			res.resources.Resources[0].GPU.Attributes[0].Key = "vendor/nvidia/model/*"
+			gpu := &cluster.Nodes[0].Resources.GPU
+			total := int64(len(tc.models))
+			gpu.Quantity = inventoryV1.NewResourcePair(total, total, 0, resource.DecimalSI)
+			gpu.Info = nil
+			for _, model := range tc.models {
+				gpu.Info = append(gpu.Info, inventoryV1.GPUInfo{
+					Vendor: "nvidia",
+					Name:   model,
+				})
+			}
+
+			inv := newInventory(cluster)
+			before := inv.Snapshot()
+			err := inv.Adjust(res)
+			if !tc.fits {
+				require.ErrorIs(t, err, ctypes.ErrInsufficientCapacity)
+				require.Equal(t, before, inv.Snapshot())
+				require.Nil(t, res.GetAllocatedResources())
+				require.Nil(t, res.ClusterParams())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "vendor/nvidia/model/a100", res.GetAllocatedResources()[0].GPU.Attributes[0].Key)
+			replay := newInventory(cluster)
+			require.NoError(t, replay.Adjust(res, ctypes.WithReservationReplay(ctypes.TEETypeNone)))
+			require.Equal(t, inv.Snapshot(), replay.Snapshot())
 		})
 	}
 }
