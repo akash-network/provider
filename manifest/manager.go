@@ -548,6 +548,10 @@ func (m *manager) validateRequest(req manifestRequest) error {
 		return err
 	}
 
+	if err = validateManifestTEE(req.value.Manifest, m.data.Groups); err != nil {
+		return err
+	}
+
 	groupNames := make([]string, 0)
 
 	for _, lease := range m.localLeases {
@@ -559,6 +563,33 @@ func (m *manager) validateRequest(req manifestRequest) error {
 		return err
 	}
 
+	return nil
+}
+
+// The placement determines the runtime for the whole group. Each service
+// declaring a TEE must agree with it, even when attestation is disabled.
+func validateManifestTEE(m maniv2beta2.Manifest, groups dvbeta.Groups) error {
+	placements := make(map[string]string, len(groups))
+	for _, group := range groups {
+		placements[group.GetName()], _ = group.GroupSpec.Requirements.Attributes.Find("tee/type").AsString()
+	}
+
+	for _, group := range m {
+		for _, service := range group.Services {
+			tee := service.Params.GetTEE()
+			if tee == nil {
+				continue
+			}
+			requested, err := clustertypes.ParseTEEType(tee.Type)
+			if err != nil || !requested.IsCC() {
+				return fmt.Errorf("%w: service %q has invalid TEE type %q", maniv2beta2.ErrInvalidManifest, service.Name, tee.Type)
+			}
+			if placement := placements[group.Name]; string(requested) != placement {
+				return fmt.Errorf("%w: service %q TEE type %q conflicts with group %q placement %q",
+					maniv2beta2.ErrInvalidManifest, service.Name, requested, group.Name, placement)
+			}
+		}
+	}
 	return nil
 }
 
