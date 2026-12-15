@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -127,11 +128,14 @@ func (c *client) findAttestationSidecarPod(ctx context.Context, namespace string
 // operator. A mixed or unavailable result stays unresolved so TEE inventory
 // adjustment rejects the workload instead of falling back to the OCI runtime.
 func (c *client) DetectTEEPlatform(ctx context.Context) ctypes.TEEPlatform {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
 	nodes, err := c.kc.CoreV1().Nodes().List(ctx, metav1.ListOptions{
 		LabelSelector: fmt.Sprintf("%s=%s", builder.AkashManagedLabelName, builder.ValTrue),
 	})
 	if err != nil {
-		c.log.Error("TEE platform detection failed; TEE workloads will be rejected", "error", err)
+		c.log.Error("TEE platform detection failed", "err", err)
 		return ctypes.TEEPlatformNone
 	}
 
@@ -146,7 +150,7 @@ func (c *client) DetectTEEPlatform(ctx context.Context) ctypes.TEEPlatform {
 	}
 
 	if hasTDX && hasSNP {
-		c.log.Error("TEE platform detection found both TDX and SNP; TEE workloads will be rejected")
+		c.log.Error("TEE platform detection found both TDX and SNP on managed nodes")
 		return ctypes.TEEPlatformNone
 	}
 	if hasTDX {

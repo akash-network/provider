@@ -174,7 +174,7 @@ const (
 type InventoryOptions struct {
 	DryRun      bool
 	TEEType     TEEType
-	TEEPlatform TEEPlatform // detected at startup from node labels
+	TEEPlatform TEEPlatform // detected from managed node labels
 }
 
 type InventoryOption func(*InventoryOptions) *InventoryOptions

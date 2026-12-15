@@ -468,6 +468,15 @@ func (dm *deploymentManager) doDeploy(pctx context.Context) ([]string, []string,
 		return nil, nil, err
 	}
 
+	// Recovery deploys directly from the stored manifest without a reservation
+	// lookup. Keep the manager for monitoring and teardown, but don't reapply
+	// a workload with invalid TEE settings.
+	if !dm.isNewLease {
+		if _, err = teeTypeFromDeployment(dm.deployment); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	currentIPs, err := dm.client.GetDeclaredIPs(ctx, dm.deployment.LeaseID())
 	if err != nil {
 		return nil, nil, err

@@ -25,6 +25,7 @@ type reservation struct {
 	allocated         bool
 	ipsConfirmed      bool
 	teeType           ctypes.TEEType
+	restoreErr        error
 }
 
 var _ ctypes.Reservation = (*reservation)(nil)

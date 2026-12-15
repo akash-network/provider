@@ -898,6 +898,7 @@ func TestTEETypeFromResourceGroup(t *testing.T) {
 		{name: "absent", want: ctypes.TEETypeNone},
 		{name: "CPU", attrs: attrtypes.Attributes{{Key: "tee/type", Value: "cpu"}}, want: ctypes.TEETypeCPU},
 		{name: "CPU and GPU", attrs: attrtypes.Attributes{{Key: "tee/type", Value: "cpu-gpu"}}, want: ctypes.TEETypeCPUGPU},
+		{name: "empty", attrs: attrtypes.Attributes{{Key: "tee/type"}}, wantErr: "invalid tee/type"},
 		{name: "invalid", attrs: attrtypes.Attributes{{Key: "tee/type", Value: "future"}}, wantErr: "invalid tee/type"},
 		{name: "duplicate", attrs: attrtypes.Attributes{
 			{Key: "tee/type", Value: "cpu"},
@@ -928,7 +929,8 @@ func TestTEETypeFromClusterParams(t *testing.T) {
 	}{
 		{name: "absent", want: ctypes.TEETypeNone},
 		{name: "CPU", params: []*crd.SchedulerParams{{TEEType: "cpu"}}, want: ctypes.TEETypeCPU},
-		{name: "disabled ignored", params: []*crd.SchedulerParams{{TEEType: "future", AttestationDisabled: true}}, want: ctypes.TEETypeNone},
+		{name: "no sidecar", params: []*crd.SchedulerParams{{TEEType: "cpu", AttestationDisabled: true}}, want: ctypes.TEETypeNone},
+		{name: "invalid without sidecar", params: []*crd.SchedulerParams{{TEEType: "future", AttestationDisabled: true}}, wantErr: "invalid stored TEE type"},
 		{name: "invalid", params: []*crd.SchedulerParams{{TEEType: "future"}}, wantErr: "invalid stored TEE type"},
 		{name: "conflicting", params: []*crd.SchedulerParams{
 			{TEEType: "cpu"},
