@@ -5,8 +5,43 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"pkg.akt.dev/go/node/types/unit"
+
+	"github.com/akash-network/provider/cluster/kube/builder"
 	ctypes "github.com/akash-network/provider/cluster/types/v1beta3"
+	crd "github.com/akash-network/provider/pkg/apis/akash.network/v2beta2"
 )
+
+func TestReplayReservesTEESidecarsWithoutSelectingRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		teeType ctypes.TEEType
+		gpus    uint64
+		memory  int64
+	}{
+		{teeType: ctypes.TEETypeCPU, memory: builder.SidecarMemoryLimitBytes},
+		{teeType: ctypes.TEETypeCPUGPU, gpus: 1, memory: builder.SidecarGPUMemoryLimitBytes},
+	} {
+		t.Run(string(tc.teeType), func(t *testing.T) {
+			cluster := interconnectGroupCluster(1)
+			inv := newInventory(cluster)
+			res := multipleReplicasGenReservations(500, tc.gpus, 2)
+			require.NoError(t, inv.Adjust(res, ctypes.WithReservationReplay(tc.teeType)))
+			require.Nil(t, res.ClusterParams())
+			require.Nil(t, res.GetAllocatedResources())
+
+			used := inv.Snapshot().Nodes[0].Resources
+			require.Equal(t, 2*(500+builder.SidecarCPULimitMillicores), used.CPU.Quantity.Allocated.MilliValue())
+			require.Equal(t, 2*(16*unit.Gi+tc.memory), used.Memory.Quantity.Allocated.Value())
+
+			// An actual bid must choose a runtime and consume the same capacity.
+			live := newInventory(cluster)
+			require.NoError(t, live.Adjust(res, ctypes.WithTEEType(tc.teeType), ctypes.WithTEEPlatform(ctypes.TEEPlatformSNP)))
+			params := res.ClusterParams().(crd.ReservationClusterSettings)
+			require.True(t, params[1].RuntimeClass.Is(ctypes.WithSNP()))
+			require.Equal(t, inv.Snapshot(), live.Snapshot())
+		})
+	}
+}
 
 func TestAdjustRejectsUnresolvedTEEPlatformBeforeInventoryMutation(t *testing.T) {
 	tests := []struct {

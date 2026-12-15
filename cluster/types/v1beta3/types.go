@@ -173,11 +173,22 @@ const (
 
 type InventoryOptions struct {
 	DryRun      bool
+	Replay      bool
 	TEEType     TEEType
 	TEEPlatform TEEPlatform // detected from managed node labels
 }
 
 type InventoryOption func(*InventoryOptions) *InventoryOptions
+
+// WithReservationReplay deducts an existing reservation from a fresh snapshot
+// without selecting a runtime or replacing the original resource offer.
+func WithReservationReplay(teeType TEEType) InventoryOption {
+	return func(opts *InventoryOptions) *InventoryOptions {
+		opts.Replay = true
+		opts.TEEType = teeType
+		return opts
+	}
+}
 
 func WithDryRun() InventoryOption {
 	return func(opts *InventoryOptions) *InventoryOptions {

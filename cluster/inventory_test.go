@@ -929,6 +929,26 @@ func TestTEETypeFromClusterParams(t *testing.T) {
 	}{
 		{name: "absent", want: ctypes.TEETypeNone},
 		{name: "CPU", params: []*crd.SchedulerParams{{TEEType: "cpu"}}, want: ctypes.TEETypeCPU},
+		{
+			name:   "CPU placement without service TEE params",
+			params: []*crd.SchedulerParams{{RuntimeClass: ctypes.RuntimeClassKataQemuSNP}},
+			want:   ctypes.TEETypeCPU,
+		},
+		{
+			name:   "GPU placement without service TEE params",
+			params: []*crd.SchedulerParams{{RuntimeClass: ctypes.RuntimeClassKataQemuNvidiaGPUTDX}},
+			want:   ctypes.TEETypeCPUGPU,
+		},
+		{
+			name: "stored runtime with attestation disabled",
+			params: []*crd.SchedulerParams{
+				{
+					RuntimeClass:        ctypes.RuntimeClassKataQemuTDX,
+					AttestationDisabled: true,
+				},
+			},
+			want: ctypes.TEETypeNone,
+		},
 		{name: "no sidecar", params: []*crd.SchedulerParams{{TEEType: "cpu", AttestationDisabled: true}}, want: ctypes.TEETypeNone},
 		{name: "invalid without sidecar", params: []*crd.SchedulerParams{{TEEType: "future", AttestationDisabled: true}}, wantErr: "invalid stored TEE type"},
 		{name: "invalid", params: []*crd.SchedulerParams{{TEEType: "future"}}, wantErr: "invalid stored TEE type"},

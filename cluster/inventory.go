@@ -529,12 +529,23 @@ func teeTypeFromClusterParams(cp interface{}) (ctypes.TEEType, error) {
 	var teeType ctypes.TEEType
 	var needsSidecar bool
 	for _, sp := range sparams {
-		if sp == nil || sp.TEEType == "" {
+		if sp == nil {
 			continue
 		}
 		parsed, err := ctypes.ParseTEEType(sp.TEEType)
 		if err != nil {
 			return ctypes.TEETypeNone, fmt.Errorf("invalid stored TEE type %q: %w", sp.TEEType, err)
+		}
+		// Placement alone can select a confidential runtime. When service
+		// TEE params are absent, follow the sidecar webhook's runtime check.
+		if parsed == ctypes.TEETypeNone {
+			if !sp.RuntimeClass.Is(ctypes.WithCC()) {
+				continue
+			}
+			parsed = ctypes.TEETypeCPU
+			if sp.RuntimeClass.Is(ctypes.WithGPU()) {
+				parsed = ctypes.TEETypeCPUGPU
+			}
 		}
 		if teeType.IsCC() && teeType != parsed {
 			return ctypes.TEETypeNone, fmt.Errorf("conflicting stored TEE types %q and %q", teeType, parsed)
@@ -546,14 +557,6 @@ func teeTypeFromClusterParams(cp interface{}) (ctypes.TEEType, error) {
 		return ctypes.TEETypeNone, nil
 	}
 	return teeType, nil
-}
-
-func (is *inventoryService) adjustOpts(teeType ctypes.TEEType) []ctypes.InventoryOption {
-	opts := []ctypes.InventoryOption{ctypes.WithTEEPlatform(is.teePlatform)}
-	if teeType != ctypes.TEETypeNone {
-		opts = append(opts, ctypes.WithTEEType(teeType))
-	}
-	return opts
 }
 
 func (is *inventoryService) handleRequest(req inventoryRequest, state *inventoryServiceState) {
@@ -601,7 +604,7 @@ func (is *inventoryService) handleRequest(req inventoryRequest, state *inventory
 	}
 
 	reservation.teeType = teeType
-	err = state.inventory.Adjust(reservation, is.adjustOpts(reservation.teeType)...)
+	err = state.inventory.Adjust(reservation, ctypes.WithTEEType(teeType), ctypes.WithTEEPlatform(is.teePlatform))
 	if err != nil {
 		log.Info("insufficient capacity for reservation")
 		inventoryRequestsCounter.WithLabelValues("reserve", "insufficient-capacity").Inc()
@@ -813,12 +816,6 @@ loop:
 			teeUpdates = nil
 			is.teePlatform = platform
 			is.log.Info("detected TEE platform", "platform", platform)
-
-			// Re-account pending TEE sidecars unless a newer snapshot is queued.
-			select {
-			case invupch <- currinv:
-			default:
-			}
 		case inv := <-invch:
 			if inv == nil {
 				continue
@@ -869,14 +866,8 @@ loop:
 				if r.allocated {
 					continue
 				}
-				// Adjust writes the runtime and resource offer. Refresh capacity
-				// on a copy so readers keep the settings they reserved. A lease
-				// awaiting TEE discovery still consumes its manifest resources.
-				pending := *r
-				if is.teePlatform == ctypes.TEEPlatformNone {
-					pending.teeType = ctypes.TEETypeNone
-				}
-				if err := state.inventory.Adjust(&pending, is.adjustOpts(pending.teeType)...); err != nil {
+				// Pending sidecars consume capacity even before platform discovery.
+				if err := state.inventory.Adjust(r, ctypes.WithReservationReplay(r.teeType)); err != nil {
 					is.log.Error("adjust inventory for pending reservation", "oid", r.OrderID(), "err", err)
 				}
 			}

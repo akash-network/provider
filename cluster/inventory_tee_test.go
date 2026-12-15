@@ -144,6 +144,36 @@ func TestInventoryDiscoversTEEOnLaterUpdate(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
+func TestInventoryReservesRestoredSidecarBeforeDiscovery(t *testing.T) {
+	group := makeGroupForInventoryTest(false, false, false)
+	stored := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: &group,
+		CParams: crd.ReservationClusterSettings{
+			1: {
+				TEEType:      "cpu",
+				RuntimeClass: ctypes.RuntimeClassKataQemuSNP,
+			},
+		},
+	}
+	inv, _ := startTEEInventory(t, &nullClient{}, stored)
+
+	// The node has 4900m free. The stored workload needs 4000m and its
+	// sidecar needs 100m, even before the node advertises SNP.
+	ordinary := dvbeta.GroupSpec{Resources: group.GetResourceUnits()}
+	ordinary.Resources[0].CPU = &rtypes.CPU{Units: rtypes.NewResourceValue(900)}
+	ordinary.Resources[0].Memory = &rtypes.Memory{Quantity: rtypes.NewResourceValue(1024)}
+	_, err := inv.reserve(testutil.LeaseID(t).OrderID(), ordinary)
+	require.ErrorIs(t, err, ctypes.ErrInsufficientCapacity)
+
+	ordinary.Resources[0].CPU = &rtypes.CPU{Units: rtypes.NewResourceValue(800)}
+	_, err = inv.reserve(testutil.LeaseID(t).OrderID(), ordinary)
+	require.NoError(t, err)
+	res, err := inv.lookup(stored.LeaseID().OrderID(), stored.ManifestGroup())
+	require.NoError(t, err)
+	require.Equal(t, stored.ClusterParams(), res.ClusterParams())
+}
+
 func TestInventoryRestoresInvalidTEEWithoutLosingCapacity(t *testing.T) {
 	group := makeGroupForInventoryTest(false, false, false)
 	group.Services[0].Params = &manifest.ServiceParams{

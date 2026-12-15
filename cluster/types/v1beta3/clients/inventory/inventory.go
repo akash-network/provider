@@ -359,7 +359,7 @@ func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.
 		}
 
 		sidecarMemBytes := builder.SidecarMemoryLimitBytes
-		if sparams.RuntimeClass.Is(builder.WithGPU()) {
+		if teeType.IsGPU() {
 			sidecarMemBytes = builder.SidecarGPUMemoryLimitBytes
 		}
 		sidecarMem := rtypes.NewResourceValue(uint64(sidecarMemBytes)) //nolint:gosec // sidecarMemBytes is a positive constant
@@ -475,19 +475,28 @@ func tryAdjustVolumesAttached(rp *inventoryV1.ResourcePair, res rtypes.ResourceV
 	return rp.SubNLZ(res)
 }
 
+// RuntimeClassForAdjustment resolves a runtime only for new TEE reservations.
+// Replay needs a valid TEE type for sidecar sizing, even without a platform.
+func RuntimeClassForAdjustment(cfg *ctypes.InventoryOptions) (builder.RuntimeClass, error) {
+	if !cfg.TEEType.IsCC() {
+		return "", nil
+	}
+	if cfg.Replay {
+		_, err := ctypes.ParseTEEType(string(cfg.TEEType))
+		return "", err
+	}
+	return builder.RuntimeClassForTEEType(cfg.TEEType, cfg.TEEPlatform)
+}
+
 func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes.InventoryOption) error {
 	cfg := &ctypes.InventoryOptions{}
 	for _, opt := range opts {
 		cfg = opt(cfg)
 	}
 
-	ccRuntimeClass := builder.RuntimeClass("")
-	if cfg.TEEType.IsCC() {
-		var err error
-		ccRuntimeClass, err = builder.RuntimeClassForTEEType(cfg.TEEType, cfg.TEEPlatform)
-		if err != nil {
-			return err
-		}
+	ccRuntimeClass, err := RuntimeClassForAdjustment(cfg)
+	if err != nil {
+		return err
 	}
 
 	origResources := reservation.Resources().GetResourceUnits()
@@ -509,8 +518,6 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 	cparams := make(crd.ReservationClusterSettings)
 
 	currInventory := inv.dup()
-
-	var err error
 
 nodes:
 	for nodeIdx := range currInventory.Nodes {
@@ -571,8 +578,10 @@ nodes:
 			*inv = currInventory
 		}
 
-		reservation.SetAllocatedResources(adjustedResources)
-		reservation.SetClusterParams(cparams)
+		if !cfg.Replay {
+			reservation.SetAllocatedResources(adjustedResources)
+			reservation.SetClusterParams(cparams)
+		}
 
 		return nil
 	}

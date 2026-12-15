@@ -222,7 +222,7 @@ func (inv *inventory) tryAdjust(
 		}
 
 		sidecarMemBytes := builder.SidecarMemoryLimitBytes
-		if sparams.RuntimeClass.Is(builder.WithGPU()) {
+		if teeType.IsGPU() {
 			sidecarMemBytes = builder.SidecarGPUMemoryLimitBytes
 		}
 		sidecarMem := rtypes.NewResourceValue(uint64(sidecarMemBytes)) //nolint:gosec // positive constant
@@ -424,13 +424,9 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 		cfg = opt(cfg)
 	}
 
-	ccRuntimeClass := builder.RuntimeClass("")
-	if cfg.TEEType.IsCC() {
-		var err error
-		ccRuntimeClass, err = builder.RuntimeClassForTEEType(cfg.TEEType, cfg.TEEPlatform)
-		if err != nil {
-			return err
-		}
+	ccRuntimeClass, err := cinventory.RuntimeClassForAdjustment(cfg)
+	if err != nil {
+		return err
 	}
 
 	origResources := reservation.Resources().GetResourceUnits()
@@ -488,8 +484,6 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 	// orders cannot interfere. A successful tryAdjust commits the entry;
 	// a rejection on any subsequent gate never touches it.
 	groupClaims := map[string]map[int]bool{}
-
-	var err error
 
 nodes:
 	for nodeIdx := range currInventory.Nodes {
@@ -550,8 +544,10 @@ nodes:
 			inv.sanitized = *currInventory.Cluster.Dup()
 		}
 
-		reservation.SetAllocatedResources(adjustedResources)
-		reservation.SetClusterParams(cparams)
+		if !cfg.Replay {
+			reservation.SetAllocatedResources(adjustedResources)
+			reservation.SetClusterParams(cparams)
+		}
 
 		return nil
 	}
