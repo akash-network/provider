@@ -169,6 +169,7 @@ func (gm *grpcProviderV1) StreamStatus(_ *emptypb.Empty, stream providerv1.Provi
 	}
 
 	events := bus.Sub(ptypes.PubSubTopicProviderStatus)
+	defer bus.Unsub(events)
 
 	for {
 		select {
@@ -176,7 +177,10 @@ func (gm *grpcProviderV1) StreamStatus(_ *emptypb.Empty, stream providerv1.Provi
 			return gm.ctx.Err()
 		case <-stream.Context().Done():
 			return stream.Context().Err()
-		case evt := <-events:
+		case evt, ok := <-events:
+			if !ok {
+				return status.Error(codes.Unavailable, "provider status bus closed")
+			}
 			val := evt.(providerv1.Status)
 			if err := stream.Send(&val); err != nil {
 				return err
