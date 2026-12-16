@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 
 	"cosmossdk.io/log"
 	gcontext "github.com/gorilla/context"
@@ -14,22 +13,6 @@ import (
 	gwutils "github.com/akash-network/provider/gateway/utils"
 	"github.com/akash-network/provider/utils/httperror"
 )
-
-// AuthHeaderTokenExtractor is a TokenExtractor that takes a request
-// and extracts the token from the Authorization header.
-func AuthHeaderTokenExtractor(r *http.Request) (string, error) {
-	authHeader := r.Header.Get("Authorization")
-	if authHeader == "" {
-		return "", nil // No error, just no JWT.
-	}
-
-	authHeaderParts := strings.Fields(authHeader)
-	if len(authHeaderParts) != 2 || strings.ToLower(authHeaderParts[0]) != "bearer" {
-		return "", httperror.ErrInvalidAuthHeader
-	}
-
-	return authHeaderParts[1], nil
-}
 
 // DefaultErrorHandler writes err as a JSON error response. Errors that are not
 // *httperror.HttpError are logged with the logger found in the request context.
@@ -72,7 +55,7 @@ func authErrorResponse(logger log.Logger, err error) *httperror.HttpError {
 func prepareAuthMiddleware(logger log.Logger) mux.MiddlewareFunc {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tokString, err := AuthHeaderTokenExtractor(r)
+			tokString, err := gwutils.AuthHeaderToken(r.Header.Values("Authorization"))
 			if err != nil {
 				// Error here means the Authorization header format was invalid, not that the token was absent.
 				writeAuthError(logger, w, err)
