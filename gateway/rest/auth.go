@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"cosmossdk.io/log"
-	gcontext "github.com/gorilla/context"
 	"github.com/gorilla/mux"
 	"pkg.akt.dev/go/util/ctxlog"
 
@@ -85,7 +84,7 @@ func prepareAuthMiddleware(logger log.Logger) mux.MiddlewareFunc {
 				return
 			}
 
-			gcontext.Set(r, claimsContextKey, claims)
+			r = withValue(r, claimsContextKey, claims)
 
 			next.ServeHTTP(w, r)
 		})

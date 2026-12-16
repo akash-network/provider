@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	gcontext "github.com/gorilla/context"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	kubeVersion "k8s.io/apimachinery/pkg/version"
@@ -90,21 +89,19 @@ type wsStreamConfig struct {
 	client    cluster.ReadClient
 }
 
-func newRouter(log log.Logger, addr sdk.Address, pclient provider.Client, ctxConfig map[interface{}]interface{}, middlewares ...mux.MiddlewareFunc) *mux.Router {
+func newRouter(log log.Logger, addr sdk.Address, pclient provider.Client, ctxConfig map[interface{}]interface{}) *mux.Router {
 	router := mux.NewRouter()
 
 	// store provider address in context as a lease's endpoints below need it
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gcontext.Set(r, providerContextKey, addr)
+			r = withValue(r, providerContextKey, addr)
 
 			next.ServeHTTP(w, r)
 		})
 	})
 
 	router.Use(prepareAuthMiddleware(log))
-
-	router.Use(middlewares...)
 
 	// GET /version
 	// provider version endpoint does not require authentication

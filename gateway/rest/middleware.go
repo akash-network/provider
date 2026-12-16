@@ -1,13 +1,13 @@
 package rest
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/akash-network/provider/utils/httperror"
-	"github.com/gorilla/context"
 	"github.com/gorilla/mux"
 
 	ajwt "pkg.akt.dev/go/util/jwt"
@@ -32,40 +32,44 @@ const (
 	claimsContextKey
 )
 
+func withValue(req *http.Request, key contextKey, val any) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), key, val))
+}
+
 func requestLeaseID(req *http.Request) mtypes.LeaseID {
-	return context.Get(req, leaseContextKey).(mtypes.LeaseID)
+	return req.Context().Value(leaseContextKey).(mtypes.LeaseID)
 }
 
 func requestLogFollow(req *http.Request) bool {
-	return context.Get(req, logFollowContextKey).(bool)
+	return req.Context().Value(logFollowContextKey).(bool)
 }
 
 func requestLogTailLines(req *http.Request) *int64 {
-	return context.Get(req, tailLinesContextKey).(*int64)
+	return req.Context().Value(tailLinesContextKey).(*int64)
 }
 
 func requestService(req *http.Request) string {
-	return context.Get(req, serviceContextKey).(string)
+	return req.Context().Value(serviceContextKey).(string)
 }
 
 func requestServices(req *http.Request) string {
-	return context.Get(req, servicesContextKey).(string)
+	return req.Context().Value(servicesContextKey).(string)
 }
 
 func requestProvider(req *http.Request) sdk.Address {
-	return context.Get(req, providerContextKey).(sdk.Address)
+	return req.Context().Value(providerContextKey).(sdk.Address)
 }
 
 func requestOwner(req *http.Request) sdk.Address {
-	return context.Get(req, ownerContextKey).(sdk.Address)
+	return req.Context().Value(ownerContextKey).(sdk.Address)
 }
 
 func requestClaims(req *http.Request) *ajwt.Claims {
-	return context.Get(req, claimsContextKey).(*ajwt.Claims)
+	return req.Context().Value(claimsContextKey).(*ajwt.Claims)
 }
 
 func requestDeploymentID(req *http.Request) dtypes.DeploymentID {
-	return context.Get(req, deploymentContextKey).(dtypes.DeploymentID)
+	return req.Context().Value(deploymentContextKey).(dtypes.DeploymentID)
 }
 
 func requireEndpointScopeForDeploymentID(scope ajwt.PermissionScope) mux.MiddlewareFunc {
@@ -110,7 +114,7 @@ func requireOwner(next http.Handler) http.Handler {
 			return
 		}
 
-		context.Set(r, ownerContextKey, claims.IssuerAddress())
+		r = withValue(r, ownerContextKey, claims.IssuerAddress())
 
 		next.ServeHTTP(w, r)
 	})
@@ -133,7 +137,7 @@ func requireDeploymentID(next http.Handler) http.Handler {
 			return
 		}
 
-		context.Set(r, deploymentContextKey, id)
+		r = withValue(r, deploymentContextKey, id)
 
 		next.ServeHTTP(w, r)
 	})
@@ -153,7 +157,7 @@ func requireLeaseID(next http.Handler) http.Handler {
 			return
 		}
 
-		context.Set(r, leaseContextKey, id)
+		r = withValue(r, leaseContextKey, id)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -169,7 +173,7 @@ func requireService() mux.MiddlewareFunc {
 				return
 			}
 
-			context.Set(req, serviceContextKey, svc)
+			req = withValue(req, serviceContextKey, svc)
 			next.ServeHTTP(w, req)
 		})
 	}
@@ -245,9 +249,9 @@ func requestStreamParams(next http.Handler) http.Handler {
 			tailLines = vl
 		}
 
-		context.Set(req, logFollowContextKey, follow)
-		context.Set(req, tailLinesContextKey, tailLines)
-		context.Set(req, servicesContextKey, services)
+		req = withValue(req, logFollowContextKey, follow)
+		req = withValue(req, tailLinesContextKey, tailLines)
+		req = withValue(req, servicesContextKey, services)
 
 		next.ServeHTTP(w, req)
 	})
