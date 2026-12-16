@@ -163,3 +163,16 @@ func TestWildcardGPUOfferReplaysOnUnchangedNode(t *testing.T) {
 		})
 	}
 }
+
+func TestWildcardGPUSkipsNodeShortOnMemory(t *testing.T) {
+	cluster := interconnectGroupCluster(2)
+	first := &cluster.Nodes[0].Resources
+	for i := range first.GPU.Info {
+		first.GPU.Info[i].Name = "t4"
+	}
+	first.Memory.Quantity.Allocated.Set(first.Memory.Quantity.Allocatable.Value())
+	res := multipleReplicasGenReservations(500, 1, 1)
+	res.resources.Resources[0].GPU.Attributes[0].Key = "vendor/nvidia/model/*"
+
+	require.NoError(t, newInventory(cluster).Adjust(res))
+}

@@ -140,3 +140,25 @@ func TestWildcardGPUOfferReplaysOnUnchangedNode(t *testing.T) {
 		})
 	}
 }
+
+func TestWildcardGPUSkipsNodeShortOnMemory(t *testing.T) {
+	node := func(model string) inventoryV1.Node {
+		n := archCluster("amd64").Nodes[0]
+		n.Name = model
+		n.Resources.GPU = inventoryV1.GPU{
+			Quantity: inventoryV1.NewResourcePair(1, 1, 0, resource.DecimalSI),
+			Info:     inventoryV1.GPUInfoS{{Vendor: "nvidia", Name: model}},
+		}
+		return n
+	}
+	full := node("t4")
+	full.Resources.Memory.Quantity.Allocated.Set(full.Resources.Memory.Quantity.Allocatable.Value())
+	res := archTestOrder("")
+	res.group.Resources[0].GPU = &rtypes.GPU{
+		Units:      rtypes.NewResourceValue(1),
+		Attributes: attrtypes.Attributes{{Key: "vendor/nvidia/model/*", Value: "true"}},
+	}
+
+	inv := newInventory(inventoryV1.Cluster{Nodes: inventoryV1.Nodes{full, node("a100")}})
+	require.NoError(t, inv.Adjust(res))
+}

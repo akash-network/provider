@@ -284,7 +284,7 @@ func (inv *inventory) Dup() ctypes.Inventory {
 // tryAdjust cluster inventory
 // It returns two boolean values. First indicates if node-wide resources satisfy (true) requirements
 // Seconds indicates if cluster-wide resources satisfy (true) requirements
-func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.TEEType, ccRuntimeClass builder.RuntimeClass) (*crd.SchedulerParams, bool, bool) {
+func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.TEEType, ccRuntimeClass builder.RuntimeClass) (_ *crd.SchedulerParams, fits bool, _ bool) {
 	nd := inv.Nodes[node].Dup()
 	sparams := &crd.SchedulerParams{}
 
@@ -292,6 +292,12 @@ func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.
 		return nil, false, true
 	}
 
+	gpuAttrs := res.GPU.Attributes
+	defer func() {
+		if !fits {
+			res.GPU.Attributes = gpuAttrs
+		}
+	}()
 	if !TryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams) {
 		return nil, false, true
 	}
