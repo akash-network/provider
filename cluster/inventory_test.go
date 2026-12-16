@@ -423,6 +423,71 @@ func makeGroupForInventoryTest(sharedHTTP, nodePort, leasedIP bool) manifest.Gro
 	return group
 }
 
+func TestInventory_ClusterDeploymentUpdatedKeepsAllocation(t *testing.T) {
+	lid := testutil.LeaseID(t)
+	bus := pubsub.NewBus()
+	subscriber, err := bus.Subscribe()
+	require.NoError(t, err)
+
+	group := manifest.Group{
+		Name: "nameForGroup",
+		Services: manifest.Services{{
+			Count: 1,
+			Resources: rtypes.Resources{
+				ID:      1,
+				CPU:     &rtypes.CPU{Units: rtypes.NewResourceValue(1)},
+				GPU:     &rtypes.GPU{Units: rtypes.NewResourceValue(0)},
+				Memory:  &rtypes.Memory{Quantity: rtypes.NewResourceValue(unit.Gi)},
+				Storage: []rtypes.Storage{{Name: "default", Quantity: rtypes.NewResourceValue(unit.Gi)}},
+			},
+		}},
+	}
+	deployment := &cmockstypes.IDeployment{}
+	deployment.On("LeaseID").Return(lid)
+	deployment.On("ManifestGroup").Return(&group)
+	deployment.On("ClusterParams").Return(crd.ClusterSettings{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = context.WithValue(ctx, fromctx.CtxKeyPubSub, tpubsub.New(ctx, 1000))
+	ctx = context.WithValue(ctx, fromctx.CtxKeyKubeClientSet, kubernetes.Interface(kfake.NewClientset()))
+	ctx = context.WithValue(ctx, fromctx.CtxKeyAkashClientSet, aclient.Interface(afake.NewClientset()))
+	ctx = context.WithValue(ctx, cfromctx.CtxKeyClientInventory, cinventory.NewNull(ctx, "nodeA"))
+
+	inv, err := newInventoryService(
+		ctx,
+		Config{InventoryResourcePollPeriod: time.Second, InventoryExternalPortQuantity: 1000},
+		testutil.Logger(t),
+		subscriber,
+		&cmocks.Client{},
+		waiter.NewNullWaiter(),
+		[]ctypes.IDeployment{deployment})
+	require.NoError(t, err)
+
+	active := func() int {
+		status, err := inv.status(context.Background())
+		if err != nil {
+			return -1
+		}
+		return len(status.Active)
+	}
+	publish := func(status event.ClusterDeploymentStatus) {
+		require.NoError(t, bus.Publish(event.ClusterDeployment{
+			LeaseID: lid,
+			Group:   &manifest.Group{Name: group.Name},
+			Status:  status,
+		}))
+	}
+
+	publish(event.ClusterDeploymentDeployed)
+	require.Eventually(t, func() bool { return active() == 1 }, 10*time.Second, 50*time.Millisecond)
+
+	publish(event.ClusterDeploymentUpdated)
+	require.Never(t, func() bool { return active() == 0 }, time.Second, 50*time.Millisecond)
+
+	cancel()
+	<-inv.lc.Done()
+}
+
 func TestInventory_StatusV1ReportsLeasedIPResourcePair(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
