@@ -172,12 +172,35 @@ const (
 )
 
 type InventoryOptions struct {
-	DryRun      bool
-	TEEType     TEEType
-	TEEPlatform TEEPlatform // detected at startup from node labels
+	DryRun        bool
+	Replay        bool
+	TEEType       TEEType
+	TEEPlatform   TEEPlatform // detected from managed node labels
+	ExcludedNodes map[string]bool
+	SelectedNodes map[string]bool
 }
 
 type InventoryOption func(*InventoryOptions) *InventoryOptions
+
+// WithNodeSelection skips excluded nodes and records the nodes used by this
+// placement attempt. Discard selected if Adjust fails partway through a group.
+func WithNodeSelection(excluded, selected map[string]bool) InventoryOption {
+	return func(opts *InventoryOptions) *InventoryOptions {
+		opts.ExcludedNodes = excluded
+		opts.SelectedNodes = selected
+		return opts
+	}
+}
+
+// WithReservationReplay deducts an existing reservation from a fresh snapshot
+// without selecting a runtime or replacing the original resource offer.
+func WithReservationReplay(teeType TEEType) InventoryOption {
+	return func(opts *InventoryOptions) *InventoryOptions {
+		opts.Replay = true
+		opts.TEEType = teeType
+		return opts
+	}
+}
 
 func WithDryRun() InventoryOption {
 	return func(opts *InventoryOptions) *InventoryOptions {

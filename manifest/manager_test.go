@@ -26,6 +26,7 @@ import (
 	dvbeta "pkg.akt.dev/go/node/deployment/v1beta4"
 	mtypes "pkg.akt.dev/go/node/market/v1"
 	mvbeta "pkg.akt.dev/go/node/market/v1beta5"
+	attrtypes "pkg.akt.dev/go/node/types/attributes/v1"
 	"pkg.akt.dev/go/sdl"
 	"pkg.akt.dev/go/testutil"
 	"pkg.akt.dev/go/util/pubsub"
@@ -493,6 +494,68 @@ func TestValidateRequestWrapsManifestError(t *testing.T) {
 	require.ErrorIs(t, err, maniv2beta2.ErrInvalidManifest)
 	require.Equal(t, http.StatusUnprocessableEntity,
 		httperror.StatusCodeFrom(ManifestSubmitErrorToHTTP(err)))
+}
+
+func TestValidateManifestTEE(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		placement string
+		teeType   string
+		second    string
+		valid     bool
+	}{
+		{name: "CPU", placement: "cpu", teeType: "cpu", valid: true},
+		{name: "empty type", placement: "cpu"},
+		{name: "unknown type", placement: "cpu", teeType: "bogus"},
+		{name: "missing placement", teeType: "cpu"},
+		{name: "placement mismatch", placement: "cpu", teeType: "cpu-gpu"},
+		{name: "conflicting services", placement: "cpu", teeType: "cpu", second: "cpu-gpu"},
+		{name: "matching services", placement: "cpu", teeType: "cpu", second: "cpu", valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newVersionTestFixture(t)
+			if tc.placement != "" {
+				req := &fx.groups[0].GroupSpec.Requirements
+				req.Attributes = append(req.Attributes, attrtypes.Attribute{
+					Key:   "tee/type",
+					Value: tc.placement,
+				})
+			}
+			fx.current[0].Services[0].Params = &maniv2beta2.ServiceParams{
+				TEE: &maniv2beta2.TEEParams{Type: tc.teeType},
+			}
+			if tc.second != "" {
+				// Split the two replicas across services sharing a resource ID.
+				web := &fx.current[0].Services[0]
+				web.Count = 1
+				worker := *web
+				worker.Name = "worker"
+				worker.Expose = nil
+				worker.Params = &maniv2beta2.ServiceParams{
+					TEE: &maniv2beta2.TEEParams{
+						Type:        tc.second,
+						Attestation: true,
+					},
+				}
+				fx.current[0].Services = append(fx.current[0].Services, worker)
+			}
+			hash, err := fx.current.Version()
+			require.NoError(t, err)
+			m := &manager{
+				daddr:           fx.did,
+				log:             logtest.New(),
+				hostnameService: allowAllHostnames{},
+			}
+			m.applyFetchResult(fx.chainRead(hash, 1))
+			err = fx.validate(m, fx.current)
+			if tc.valid {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, maniv2beta2.ErrInvalidManifest)
+			require.Equal(t, http.StatusUnprocessableEntity, httperror.StatusCodeFrom(ManifestSubmitErrorToHTTP(err)))
+		})
+	}
 }
 
 // TestManifestVersionFollowsChainReadsByHeight checks which manifest version the manager

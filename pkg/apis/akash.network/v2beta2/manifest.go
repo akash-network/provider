@@ -233,6 +233,7 @@ func (m *Manifest) Deployment() (ctypes.IDeployment, error) {
 		lid:             lid,
 		group:           group,
 		cparams:         cparams,
+		serviceSettings: ClusterSettings{SchedulerParams: schedulerParams},
 		resourceVersion: m.ResourceVersion,
 	}, nil
 }

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +48,7 @@ var (
 	errReservationNotFound      = errors.New("reservation not found")
 	errInventoryNotAvailableYet = errors.New("inventory status not available yet")
 	errInventoryReservation     = errors.New("inventory error")
+	errTEEPlatformUnresolved    = fmt.Errorf("%w: TEE platform unresolved", errInventoryReservation)
 	errNoLeasedIPsAvailable     = fmt.Errorf("%w: no leased IPs available", errInventoryReservation)
 	errInsufficientIPs          = fmt.Errorf("%w: insufficient number of IPs", errInventoryReservation)
 
@@ -81,9 +84,11 @@ type invSnapshotResp struct {
 }
 
 type inventoryRequest struct {
-	order     mtypes.OrderID
-	resources dtypes.ResourceGroup
-	ch        chan<- inventoryResponse
+	order       mtypes.OrderID
+	resources   dtypes.ResourceGroup
+	teeType     ctypes.TEEType
+	teePlatform ctypes.TEEPlatform
+	ch          chan<- inventoryResponse
 }
 
 type inventoryResponse struct {
@@ -93,7 +98,7 @@ type inventoryResponse struct {
 
 type inventoryService struct {
 	config                 Config
-	client                 Client
+	resolveTEEPlatform     func() ctypes.TEEPlatform
 	sub                    pubsub.Subscriber
 	statusch               chan chan<- inventoryV1.InventoryMetrics
 	statusV1ch             chan chan<- invSnapshotResp
@@ -106,7 +111,6 @@ type inventoryService struct {
 	lc                     lifecycle.Lifecycle
 	waiter                 waiter.OperatorWaiter
 	availableExternalPorts uint
-	teePlatform            ctypes.TEEPlatform
 
 	clients struct {
 		ip        cip.Client
@@ -130,7 +134,7 @@ func newInventoryService(
 
 	is := &inventoryService{
 		config:                 config,
-		client:                 client,
+		resolveTEEPlatform:     newTEEPlatformResolver(ctx, client, log),
 		sub:                    sub,
 		statusch:               make(chan chan<- inventoryV1.InventoryMetrics),
 		statusV1ch:             make(chan chan<- invSnapshotResp),
@@ -147,16 +151,14 @@ func newInventoryService(
 	is.clients.inventory = cfromctx.ClientInventoryFromContext(ctx)
 	is.clients.ip = cfromctx.ClientIPFromContext(ctx)
 
-	is.teePlatform = client.DetectTEEPlatform(ctx)
-	if is.teePlatform != ctypes.TEEPlatformNone {
-		is.log.Info("detected TEE platform", "platform", is.teePlatform)
-	}
-
 	reservations := make([]*reservation, 0, len(deployments))
 	for _, d := range deployments {
 		res := newReservation(d.LeaseID().OrderID(), d.ManifestGroup())
 		res.SetClusterParams(d.ClusterParams())
-		res.teeType = teeTypeFromClusterParams(d.ClusterParams())
+		res.teeType, res.restoreErr = teeTypeFromDeployment(d)
+		if res.restoreErr != nil {
+			is.log.Error("keeping capacity for lease with invalid TEE settings", "lid", d.LeaseID(), "err", res.restoreErr)
+		}
 
 		reservations = append(reservations, res)
 	}
@@ -205,11 +207,24 @@ func (is *inventoryService) reserve(order mtypes.OrderID, resources dtypes.Resou
 		}
 	}
 
+	teeType, err := teeTypeFromResourceGroup(resources)
+	if err != nil {
+		inventoryRequestsCounter.WithLabelValues("reserve", "invalid-tee-type").Inc()
+		return nil, err
+	}
+
 	ch := make(chan inventoryResponse, 1)
 	req := inventoryRequest{
 		order:     order,
 		resources: resources,
+		teeType:   teeType,
 		ch:        ch,
+	}
+
+	// Probe in the order's goroutine so a slow Kubernetes list cannot
+	// block inventory updates, ordinary bids, or reservation releases.
+	if teeType.IsCC() {
+		req.teePlatform = is.resolveTEEPlatform()
 	}
 
 	select {
@@ -438,6 +453,8 @@ func updateReservationMetrics(reservations []*reservation) {
 
 type inventoryServiceState struct {
 	inventory    ctypes.Inventory
+	heldNodes    map[string]bool
+	heldStorage  map[string]bool
 	ipAddrUsage  cip.AddressUsage
 	reservations []*reservation
 }
@@ -479,67 +496,175 @@ func leasedIPStatus(state *inventoryServiceState) inventoryV1.ResourcePair {
 
 // teeTypeFromResourceGroup extracts the TEE type from the placement requirement
 // attributes of a resource group (e.g. tee/type=cpu-gpu).
-func teeTypeFromResourceGroup(rg dtypes.ResourceGroup) ctypes.TEEType {
-	var attrs atypes.Attributes
-	switch v := rg.(type) {
-	case dtypes.GroupSpec:
-		attrs = v.Requirements.Attributes
-	case *dtypes.GroupSpec:
-		attrs = v.Requirements.Attributes
-	case dtypes.Group:
-		attrs = v.GroupSpec.Requirements.Attributes
-	case *dtypes.Group:
-		attrs = v.GroupSpec.Requirements.Attributes
-	default:
-		return ctypes.TEETypeNone
-	}
-	for _, attr := range attrs {
-		if attr.Key == "tee/type" {
-			t, err := ctypes.ParseTEEType(attr.Value)
-			if err == nil {
-				return t
-			}
+func teeTypeFromResourceGroup(rg dtypes.ResourceGroup) (ctypes.TEEType, error) {
+	var teeType ctypes.TEEType
+	for _, attr := range placementRequirements(rg).Attributes {
+		if attr.Key != "tee/type" {
+			continue
 		}
+		if teeType.IsCC() {
+			return ctypes.TEETypeNone, fmt.Errorf("duplicate tee/type placement attribute")
+		}
+		parsed, err := ctypes.ParseTEEType(attr.Value)
+		if err != nil || !parsed.IsCC() {
+			return ctypes.TEETypeNone, fmt.Errorf("invalid tee/type placement attribute %q", attr.Value)
+		}
+		teeType = parsed
 	}
-	return ctypes.TEETypeNone
+	return teeType, nil
 }
 
-// teeTypeFromClusterParams extracts the TEE type from stored cluster params
-// (used for existing reservations loaded at startup).
-func teeTypeFromClusterParams(cp interface{}) ctypes.TEEType {
+// The reservation map has one entry per resource ID. Check each stored
+// service before trusting that map, since several services can share an ID.
+func teeTypeFromDeployment(d ctypes.IDeployment) (ctypes.TEEType, error) {
+	if stored, ok := d.(interface{ ServiceSettings() crd.ClusterSettings }); ok {
+		return teeTypeFromClusterParams(stored.ServiceSettings())
+	}
+	return teeTypeFromClusterParams(d.ClusterParams())
+}
+
+func teeTypeFromClusterParams(cp interface{}) (ctypes.TEEType, error) {
 	var sparams []*crd.SchedulerParams
 	switch v := cp.(type) {
 	case *crd.ClusterSettings:
 		if v == nil {
-			return ctypes.TEETypeNone
+			return ctypes.TEETypeNone, nil
 		}
 		sparams = v.SchedulerParams
 	case crd.ClusterSettings:
 		sparams = v.SchedulerParams
+	case crd.ReservationClusterSettings:
+		sparams = make([]*crd.SchedulerParams, 0, len(v))
+		for _, sp := range v {
+			sparams = append(sparams, sp)
+		}
 	default:
-		return ctypes.TEETypeNone
+		return ctypes.TEETypeNone, nil
 	}
+
+	// All services must agree on the TEE type. Only services with
+	// attestation enabled need a sidecar.
+	var teeType ctypes.TEEType
+	var needsSidecar bool
 	for _, sp := range sparams {
-		if sp != nil && sp.TEEType != "" && !sp.AttestationDisabled {
-			t, err := ctypes.ParseTEEType(sp.TEEType)
-			if err == nil {
-				return t
+		if sp == nil {
+			continue
+		}
+		parsed, err := ctypes.ParseTEEType(sp.TEEType)
+		if err != nil {
+			return ctypes.TEETypeNone, fmt.Errorf("invalid stored TEE type %q: %w", sp.TEEType, err)
+		}
+		// Placement alone can select a confidential runtime. When service
+		// TEE params are absent, follow the sidecar webhook's runtime check.
+		if parsed == ctypes.TEETypeNone {
+			if !sp.RuntimeClass.Is(ctypes.WithCC()) {
+				continue
+			}
+			parsed = ctypes.TEETypeCPU
+			if sp.RuntimeClass.Is(ctypes.WithGPU()) {
+				parsed = ctypes.TEETypeCPUGPU
+			}
+		}
+		if teeType.IsCC() && teeType != parsed {
+			return ctypes.TEETypeNone, fmt.Errorf("conflicting stored TEE types %q and %q", teeType, parsed)
+		}
+		teeType = parsed
+		needsSidecar = needsSidecar || !sp.AttestationDisabled
+	}
+	if !needsSidecar {
+		return ctypes.TEETypeNone, nil
+	}
+	return teeType, nil
+}
+
+// A restored lease may never have fit a snapshot in this process. Protect
+// nodes with compatible hardware until we can account for its placement.
+func holdCompatibleNodes(held map[string]bool, nodes inventoryV1.Nodes, group dtypes.ResourceGroup) {
+	for _, res := range group.GetResourceUnits() {
+		count := res.GPU.Units.Value()
+		attrs, gpuErr := cinventory.ParseGPUAttributes(res.GPU.Attributes)
+		for _, node := range nodes {
+			if ok, err := cinventory.CPUArchMatches(node.Resources.CPU.Info, res.CPU.Attributes); err == nil && !ok {
+				continue
+			}
+			if count > 0 && gpuErr == nil {
+				if _, _, ok := cinventory.MatchGPU(node.Resources.GPU.Info, attrs, count); !ok {
+					continue
+				}
+			}
+			held[node.Name] = true
+		}
+	}
+}
+
+func persistentClasses(group dtypes.ResourceGroup) []string {
+	var classes []string
+	for _, res := range group.GetResourceUnits() {
+		for _, volume := range res.Storage {
+			if attrs, err := cinventory.ParseStorageAttributes(volume.Attributes); err == nil && attrs.Persistent {
+				classes = append(classes, attrs.Class)
 			}
 		}
 	}
-	return ctypes.TEETypeNone
+	return classes
 }
 
-func (is *inventoryService) adjustOpts(teeType ctypes.TEEType) []ctypes.InventoryOption {
-	opts := []ctypes.InventoryOption{ctypes.WithTEEPlatform(is.teePlatform)}
-	if teeType != ctypes.TEETypeNone {
-		opts = append(opts, ctypes.WithTEEType(teeType))
+func (is *inventoryService) replayPending(state *inventoryServiceState) {
+	state.heldNodes = nil
+	state.heldStorage = nil
+	var nodes inventoryV1.Nodes
+	for _, r := range state.reservations {
+		if r.allocated {
+			continue
+		}
+		// Pending sidecars consume capacity even before platform discovery.
+		err := r.adjust(state.inventory, nil, ctypes.WithReservationReplay(r.teeType))
+		if err == nil {
+			continue
+		}
+		is.log.Error("adjust inventory for pending reservation", "oid", r.OrderID(), "err", err)
+
+		// Adjust is atomic. Keep the last placement off limits to new bids,
+		// but let other pending reservations replay against the full cluster.
+		if state.heldNodes == nil {
+			state.heldNodes = make(map[string]bool)
+			state.heldStorage = make(map[string]bool)
+		}
+		if len(r.placedNodes) > 0 {
+			maps.Copy(state.heldNodes, r.placedNodes)
+		} else {
+			if nodes == nil {
+				nodes = state.inventory.Snapshot().Nodes
+			}
+			holdCompatibleNodes(state.heldNodes, nodes, r.Resources())
+		}
+		// Persistent pools are shared even if the original node is gone.
+		for _, class := range persistentClasses(r.Resources()) {
+			state.heldStorage[class] = true
+		}
 	}
-	return opts
 }
 
 func (is *inventoryService) handleRequest(req inventoryRequest, state *inventoryServiceState) {
 	log := is.log.With("oid", req.order)
+
+	if len(state.heldStorage) > 0 {
+		for _, class := range persistentClasses(req.resources) {
+			if state.heldStorage[class] {
+				log.Info("pending reservation needs storage class", "class", class)
+				inventoryRequestsCounter.WithLabelValues("reserve", "insufficient-capacity").Inc()
+				req.ch <- inventoryResponse{err: ctypes.ErrInsufficientCapacity}
+				return
+			}
+		}
+	}
+
+	if req.teeType.IsCC() && req.teePlatform == ctypes.TEEPlatformNone {
+		log.Info("TEE platform unresolved", "tee_type", req.teeType)
+		inventoryRequestsCounter.WithLabelValues("reserve", "unresolved-tee-platform").Inc()
+		req.ch <- inventoryResponse{err: errTEEPlatformUnresolved}
+		return
+	}
 
 	// convert the resources to the committed amount
 	resourcesToCommit := is.resourcesToCommit(req.resources)
@@ -569,8 +694,8 @@ func (is *inventoryService) handleRequest(req inventoryRequest, state *inventory
 		reservation.ipsConfirmed = true // No IPs, just mark it as confirmed implicitly
 	}
 
-	reservation.teeType = teeTypeFromResourceGroup(req.resources)
-	err := state.inventory.Adjust(reservation, is.adjustOpts(reservation.teeType)...)
+	reservation.teeType = req.teeType
+	err := reservation.adjust(state.inventory, state.heldNodes, ctypes.WithTEEType(req.teeType), ctypes.WithTEEPlatform(req.teePlatform))
 	if err != nil {
 		log.Info("insufficient capacity for reservation")
 		inventoryRequestsCounter.WithLabelValues("reserve", "insufficient-capacity").Inc()
@@ -582,6 +707,31 @@ func (is *inventoryService) handleRequest(req inventoryRequest, state *inventory
 	state.reservations = append(state.reservations, reservation)
 	req.ch <- inventoryResponse{value: reservation}
 	inventoryRequestsCounter.WithLabelValues("reserve", "create").Inc()
+}
+
+// A TEE label change need not produce an inventory update. Let the next TEE
+// order retry a miss, limiting bursts to one node list per cooldown.
+func newTEEPlatformResolver(ctx context.Context, client Client, log log.Logger) func() ctypes.TEEPlatform {
+	const retryDelay = 30 * time.Second
+	var mu sync.Mutex
+	var platform ctypes.TEEPlatform
+	var retryAfter time.Time
+
+	return func() ctypes.TEEPlatform {
+		mu.Lock()
+		defer mu.Unlock()
+		if platform != ctypes.TEEPlatformNone || time.Now().Before(retryAfter) || ctx.Err() != nil {
+			return platform
+		}
+
+		platform = client.DetectTEEPlatform(ctx)
+		if platform == ctypes.TEEPlatformNone {
+			retryAfter = time.Now().Add(retryDelay)
+		} else {
+			log.Info("detected TEE platform", "platform", platform)
+		}
+		return platform
+	}
 }
 
 func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservation) {
@@ -608,6 +758,16 @@ func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservat
 	var currinv ctypes.Inventory
 
 	invupch := make(chan ctypes.Inventory, 1)
+
+	// Rebuild from the unadjusted snapshot unless a newer one is queued.
+	refreshPending := func() {
+		if currinv != nil {
+			select {
+			case invupch <- currinv:
+			default:
+			}
+		}
+	}
 
 	invch := is.clients.inventory.ResultChan()
 	var reservech <-chan inventoryRequest
@@ -636,7 +796,6 @@ func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservat
 	trySignal := func() {
 		select {
 		case signalch <- struct{}{}:
-		case <-is.lc.ShutdownRequest():
 		default:
 		}
 	}
@@ -675,12 +834,7 @@ loop:
 							"group_name", res.Resources().GetName(),
 							"allocated", res.allocated)
 
-						if currinv != nil {
-							select {
-							case invupch <- currinv:
-							default:
-							}
-						}
+						refreshPending()
 					}
 
 					break
@@ -700,6 +854,11 @@ loop:
 				}
 				if res.Resources().GetName() != req.resources.GetName() {
 					continue
+				}
+				if res.restoreErr != nil {
+					req.ch <- inventoryResponse{err: res.restoreErr}
+					inventoryRequestsCounter.WithLabelValues("lookup", "invalid-tee-type").Inc()
+					continue loop
 				}
 				req.ch <- inventoryResponse{value: res}
 				inventoryRequestsCounter.WithLabelValues("lookup", "found").Inc()
@@ -722,6 +881,9 @@ loop:
 				is.log.Info("removing reservation", "oid", res.OrderID())
 
 				state.reservations = append(state.reservations[:idx], state.reservations[idx+1:]...)
+				if state.heldNodes != nil {
+					refreshPending()
+				}
 				// reclaim availableExternalPorts if unreserving allocated resources
 				if res.allocated {
 					is.availableExternalPorts += reservationCountEndpoints(res)
@@ -784,14 +946,7 @@ loop:
 				is.log.Error("unable to dump cluster inventory", "err", err)
 			}
 
-			// readjust inventory accordingly with pending leases
-			for _, r := range state.reservations {
-				if !r.allocated {
-					if err := state.inventory.Adjust(r, is.adjustOpts(r.teeType)...); err != nil {
-						is.log.Error("adjust inventory for pending reservation", "oid", r.OrderID(), "err", err)
-					}
-				}
-			}
+			is.replayPending(state)
 
 			trySignal()
 		case run := <-runch:

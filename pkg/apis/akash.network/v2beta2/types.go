@@ -27,6 +27,7 @@ type deployment struct {
 	lid             mtypes.LeaseID
 	group           mani.Group
 	cparams         interface{}
+	serviceSettings ClusterSettings
 	resourceVersion string
 }
 
@@ -40,6 +41,12 @@ func (d deployment) ManifestGroup() *mani.Group {
 
 func (d deployment) ClusterParams() interface{} {
 	return d.cparams
+}
+
+// ServiceSettings retains the original settings of every stored service,
+// including those that share a resource ID in ClusterParams.
+func (d deployment) ServiceSettings() ClusterSettings {
+	return d.serviceSettings
 }
 
 func (d deployment) ResourceVersion() string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"golang.org/x/sync/errgroup"
@@ -283,7 +284,7 @@ func (inv *inventory) Dup() ctypes.Inventory {
 // tryAdjust cluster inventory
 // It returns two boolean values. First indicates if node-wide resources satisfy (true) requirements
 // Seconds indicates if cluster-wide resources satisfy (true) requirements
-func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.TEEType, teePlatform ctypes.TEEPlatform) (*crd.SchedulerParams, bool, bool) {
+func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.TEEType, ccRuntimeClass builder.RuntimeClass) (*crd.SchedulerParams, bool, bool) {
 	nd := inv.Nodes[node].Dup()
 	sparams := &crd.SchedulerParams{}
 
@@ -291,7 +292,7 @@ func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.
 		return nil, false, true
 	}
 
-	if !tryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams, teeType, teePlatform) {
+	if !TryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams) {
 		return nil, false, true
 	}
 
@@ -346,12 +347,8 @@ func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.
 		}
 	}
 
-	// Confidential compute: set runtime class for CPU-only CC (GPU path
-	// sets it in tryAdjustGPU) and reserve sidecar resources.
 	if teeType.IsCC() {
-		if sparams.RuntimeClass == "" {
-			sparams.RuntimeClass = builder.RuntimeClassForTEEType(string(teeType), string(teePlatform))
-		}
+		sparams.RuntimeClass = ccRuntimeClass
 
 		sidecarCPU := rtypes.NewResourceValue(uint64(builder.SidecarCPULimitMillicores))
 		if !nd.Resources.CPU.Quantity.SubMilliNLZ(sidecarCPU) {
@@ -359,7 +356,7 @@ func (inv *inventory) tryAdjust(node int, res *rtypes.Resources, teeType ctypes.
 		}
 
 		sidecarMemBytes := builder.SidecarMemoryLimitBytes
-		if sparams.RuntimeClass.Is(builder.WithGPU()) {
+		if teeType.IsGPU() {
 			sidecarMemBytes = builder.SidecarGPUMemoryLimitBytes
 		}
 		sidecarMem := rtypes.NewResourceValue(uint64(sidecarMemBytes)) //nolint:gosec // sidecarMemBytes is a positive constant
@@ -388,82 +385,71 @@ func tryAdjustCPU(rp *inventoryV1.CPU, res *rtypes.CPU) bool {
 	return rp.Quantity.SubMilliNLZ(res.Units)
 }
 
-func tryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerParams, teeType ctypes.TEEType, teePlatform ctypes.TEEPlatform) bool {
-	reqCnt := res.Units.Value()
+// MatchGPU finds enough devices for one concrete vendor and model. A wildcard
+// allows a choice of models, but the offer can name only one of them.
+func MatchGPU(devices inventoryV1.GPUInfoS, attrs GPUAttributes, count uint64) (inventoryV1.GPUInfo, *GPUModelAttributes, bool) {
+	type model struct {
+		vendor string
+		name   string
+	}
+	matches := make(map[model]uint64)
+	for _, info := range devices {
+		attr, ok := attrs[info.Vendor].ExistsOrWildcard(info.Name)
+		if !ok {
+			continue
+		}
+		if attr != nil {
+			if attr.RAM != "" && attr.RAM != info.MemorySize {
+				continue
+			}
+			if attr.Interface != "" && attr.Interface != ctypes.FilterGPUInterface(info.Interface) {
+				continue
+			}
+		}
 
-	if reqCnt == 0 {
+		key := model{vendor: info.Vendor, name: info.Name}
+		matches[key]++
+		if matches[key] == count {
+			return info, attr, true
+		}
+	}
+	return inventoryV1.GPUInfo{}, nil, false
+}
+
+// TryAdjustGPU deducts a replayable GPU allocation and records the chosen
+// model, retaining any memory and interface constraints from the order.
+func TryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerParams) bool {
+	if res.Units.Value() == 0 {
 		return true
 	}
-
 	if rp.Quantity.Available().Value() == 0 {
 		return false
 	}
-
 	attrs, err := ParseGPUAttributes(res.Attributes)
 	if err != nil {
 		return false
 	}
-
-	for _, info := range rp.Info {
-		models, exists := attrs[info.Vendor]
-		if !exists {
-			continue
-		}
-
-		attr, exists := models.ExistsOrWildcard(info.Name)
-		if !exists {
-			continue
-		}
-
-		if attr != nil {
-			if (attr.RAM != "") && (attr.RAM != info.MemorySize) {
-				continue
-			}
-
-			if (attr.Interface != "") && (attr.Interface != info.Interface) {
-				continue
-			}
-		}
-
-		reqCnt--
-		if reqCnt == 0 {
-			vendor := strings.ToLower(info.Vendor)
-
-			if !rp.Quantity.SubNLZ(res.Units) {
-				return false
-			}
-
-			sParamsEnsureGPU(sparams)
-			sparams.Resources.GPU.Vendor = vendor
-			sparams.Resources.GPU.Model = info.Name
-
-			if teeType.IsCC() {
-				sparams.RuntimeClass = builder.RuntimeClassForTEEType(string(teeType), string(teePlatform))
-			}
-
-			key := fmt.Sprintf("vendor/%s/model/%s", vendor, info.Name)
-			if attr != nil {
-				if attr.RAM != "" {
-					key = fmt.Sprintf("%s/ram/%s", key, attr.RAM)
-				}
-
-				if attr.Interface != "" {
-					key = fmt.Sprintf("%s/interface/%s", key, attr.Interface)
-				}
-			}
-
-			res.Attributes = attrtypes.Attributes{
-				{
-					Key:   key,
-					Value: "true",
-				},
-			}
-
-			return true
-		}
+	info, attr, ok := MatchGPU(rp.Info, attrs, res.Units.Value())
+	if !ok || !rp.Quantity.SubNLZ(res.Units) {
+		return false
 	}
 
-	return false
+	vendor := strings.ToLower(info.Vendor)
+	sParamsEnsureGPU(sparams)
+	sparams.Resources.GPU.Vendor = vendor
+	sparams.Resources.GPU.Model = info.Name
+
+	key := fmt.Sprintf("vendor/%s/model/%s", vendor, info.Name)
+	if attr != nil {
+		if attr.RAM != "" {
+			key = fmt.Sprintf("%s/ram/%s", key, attr.RAM)
+		}
+		if attr.Interface != "" {
+			key = fmt.Sprintf("%s/interface/%s", key, attr.Interface)
+		}
+	}
+	res.Attributes = attrtypes.Attributes{{Key: key, Value: "true"}}
+	return true
 }
 
 func tryAdjustEphemeralStorage(rp *inventoryV1.ResourcePair, res *rtypes.Storage) bool {
@@ -475,36 +461,75 @@ func tryAdjustVolumesAttached(rp *inventoryV1.ResourcePair, res rtypes.ResourceV
 	return rp.SubNLZ(res)
 }
 
+// RuntimeClassForAdjustment resolves a runtime only for new TEE reservations.
+// Replay needs a valid TEE type for sidecar sizing, even without a platform.
+func RuntimeClassForAdjustment(cfg *ctypes.InventoryOptions) (builder.RuntimeClass, error) {
+	if !cfg.TEEType.IsCC() {
+		return "", nil
+	}
+	if cfg.Replay {
+		_, err := ctypes.ParseTEEType(string(cfg.TEEType))
+		return "", err
+	}
+	return builder.RuntimeClassForTEEType(cfg.TEEType, cfg.TEEPlatform)
+}
+
+// AdjustmentResources keeps the original placement hints separate from the
+// mutable resources used for fitting. An outstanding bid has a concrete GPU
+// offer. A lease restored from its manifest may have no offer to replay.
+func AdjustmentResources(reservation ctypes.ReservationGroup, replay bool) (dvbeta.ResourceUnits, dvbeta.ResourceUnits, error) {
+	requested := reservation.Resources().GetResourceUnits()
+	selected := requested
+	if replay {
+		if allocated := reservation.GetAllocatedResources(); len(allocated) != 0 {
+			selected = allocated
+		}
+	}
+
+	if len(selected) != len(requested) {
+		return nil, nil, ctypes.ErrGroupResourceMismatch
+	}
+	adjusted := make(dvbeta.ResourceUnits, len(selected))
+	for i, res := range selected {
+		if res.ID != requested[i].ID || res.Count != requested[i].Count {
+			return nil, nil, ctypes.ErrGroupResourceMismatch
+		}
+		adjusted[i] = dvbeta.ResourceUnit{
+			Resources: res.Resources.Dup(),
+			Count:     res.Count,
+		}
+	}
+	return requested, adjusted, nil
+}
+
 func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes.InventoryOption) error {
 	cfg := &ctypes.InventoryOptions{}
 	for _, opt := range opts {
 		cfg = opt(cfg)
 	}
 
-	origResources := reservation.Resources().GetResourceUnits()
-	resources := make(dvbeta.ResourceUnits, 0, len(origResources))
-	adjustedResources := make(dvbeta.ResourceUnits, 0, len(origResources))
-
-	for _, res := range origResources {
-		resources = append(resources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
-
-		adjustedResources = append(adjustedResources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
+	ccRuntimeClass, err := RuntimeClassForAdjustment(cfg)
+	if err != nil {
+		return err
 	}
+
+	origResources, adjustedResources, err := AdjustmentResources(reservation, cfg.Replay)
+	if err != nil {
+		return err
+	}
+	// Only the remaining counts change as replicas are placed.
+	resources := slices.Clone(origResources)
 
 	cparams := make(crd.ReservationClusterSettings)
 
 	currInventory := inv.dup()
 
-	var err error
-
 nodes:
 	for nodeIdx := range currInventory.Nodes {
+		name := currInventory.Nodes[nodeIdx].Name
+		if cfg.ExcludedNodes[name] {
+			continue
+		}
 		for i := len(resources) - 1; i >= 0; i-- {
 			adjustedGroup := false
 
@@ -518,7 +543,7 @@ nodes:
 			}
 
 			for ; resources[i].Count > 0; resources[i].Count-- {
-				sparams, nStatus, cStatus := currInventory.tryAdjust(nodeIdx, adjusted, cfg.TEEType, cfg.TEEPlatform)
+				sparams, nStatus, cStatus := currInventory.tryAdjust(nodeIdx, adjusted, cfg.TEEType, ccRuntimeClass)
 				if !cStatus {
 					// cannot satisfy cluster-wide resources, stop lookup
 					break nodes
@@ -527,6 +552,9 @@ nodes:
 				if !nStatus {
 					// cannot satisfy node-wide resources, try with next node
 					continue nodes
+				}
+				if cfg.SelectedNodes != nil {
+					cfg.SelectedNodes[name] = true
 				}
 
 				// at this point we expect all replicas of the same service to produce
@@ -562,8 +590,10 @@ nodes:
 			*inv = currInventory
 		}
 
-		reservation.SetAllocatedResources(adjustedResources)
-		reservation.SetClusterParams(cparams)
+		if !cfg.Replay {
+			reservation.SetAllocatedResources(adjustedResources)
+			reservation.SetClusterParams(cparams)
+		}
 
 		return nil
 	}

@@ -21,8 +21,51 @@ import (
 	ctypes "github.com/akash-network/provider/cluster/types/v1beta3"
 	"github.com/akash-network/provider/event"
 	cmocks "github.com/akash-network/provider/mocks/cluster"
+	crd "github.com/akash-network/provider/pkg/apis/akash.network/v2beta2"
 	"github.com/akash-network/provider/session"
 )
+
+func TestRecoveryDoesNotReapplyConflictingTEEManifest(t *testing.T) {
+	lid := testutil.LeaseID(t)
+	client := clientmocks.NewClient(t)
+	query := clientmocks.NewQueryClient(t)
+	market := marketmocks.NewQueryClient(t)
+	client.On("Query").Return(query)
+	query.On("Market").Return(market)
+	market.On("Lease", mock.Anything, &mvbeta.QueryLeaseRequest{ID: lid}).Return(&mvbeta.QueryLeaseResponse{
+		Lease: mv1.Lease{
+			ID:    lid,
+			State: mv1.LeaseActive,
+		},
+	}, nil).Once()
+
+	// Both services use the same resource ID. Keying settings by that ID
+	// before validating the stored manifest would hide the first type.
+	group := makeGroupForInventoryTest(false, false, false)
+	worker := group.Services[0]
+	worker.Name = "worker"
+	group.Services = append(group.Services, worker)
+	stored, err := crd.NewManifest("test", lid, &group, crd.ClusterSettings{
+		SchedulerParams: []*crd.SchedulerParams{
+			{TEEType: "cpu"},
+			{TEEType: "cpu-gpu"},
+		},
+	})
+	require.NoError(t, err)
+	deployment, err := stored.Deployment()
+	require.NoError(t, err)
+
+	kube := cmocks.NewClient(t)
+	dm := &deploymentManager{
+		session:    session.New(log.NewNopLogger(), client, nil, 0),
+		client:     kube,
+		deployment: deployment,
+	}
+	_, _, err = dm.doDeploy(t.Context())
+	require.ErrorContains(t, err, "conflicting stored TEE types")
+	require.NotErrorIs(t, err, ErrLeaseInactive)
+	kube.AssertNotCalled(t, "Deploy", mock.Anything, mock.Anything)
+}
 
 func TestDeploymentManagerCleansUpClosedLeaseOnRecovery(t *testing.T) {
 	testDeploymentManagerRecovery(t, false)

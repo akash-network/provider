@@ -3,13 +3,12 @@ package inventory
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 	inventoryV1 "pkg.akt.dev/go/inventory/v1"
-	dvbeta "pkg.akt.dev/go/node/deployment/v1beta4"
-	attrtypes "pkg.akt.dev/go/node/types/attributes/v1"
 	rtypes "pkg.akt.dev/go/node/types/resources/v1beta4"
 
 	"github.com/akash-network/provider/cluster/kube/builder"
@@ -102,9 +101,6 @@ func sanitizeQuantity(quantity *resource.Quantity) {
 // It returns two boolean values. First indicates if node-wide resources satisfy (true) requirements
 // Seconds indicates if cluster-wide resources satisfy (true) requirements
 //
-// teeType/teePlatform carry the confidential-compute selection through to
-// tryAdjustGPU.
-//
 // requiredFabric is the placement-level interconnect fabric pin extracted by the
 // caller from `Reservation.Resources()` via PlacementRequiredFabric. Empty
 // string means no fabric pin (any interconnect fabric satisfies the bid); a
@@ -115,7 +111,8 @@ func (inv *inventory) tryAdjust(
 	node int,
 	res *rtypes.Resources,
 	teeType ctypes.TEEType,
-	teePlatform ctypes.TEEPlatform,
+	ccRuntimeClass builder.RuntimeClass,
+	offered *crd.SchedulerParams,
 	requiredFabric string,
 	requiresInterconnect bool,
 	interconnectGroup string,
@@ -146,7 +143,7 @@ func (inv *inventory) tryAdjust(
 		return nil, false, true
 	}
 
-	// tryAdjustInterconnect before tryAdjustGPU so the interconnect stamp lands even if
+	// tryAdjustInterconnect before TryAdjustGPU so the interconnect stamp lands even if
 	// GPU adjust is about to clobber res.GPU.Attributes. We rely on the
 	// caller's `requiresInterconnect` flag (pulled from the pristine resource)
 	// rather than re-reading attributes here — see the helper's doc.
@@ -154,7 +151,17 @@ func (inv *inventory) tryAdjust(
 		return nil, false, true
 	}
 
-	if !tryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams, teeType, teePlatform) {
+	if !cinventory.TryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams) {
+		return nil, false, true
+	}
+
+	if !teeType.IsCC() && sparams.Resources != nil && sparams.Resources.GPU != nil && sparams.Resources.GPU.Vendor == builder.GPUVendorNvidia {
+		sparams.RuntimeClass = runtimeClassNvidia
+	}
+
+	// The same GPU model can be attached to a different interconnect.
+	// Replay must satisfy the node selectors and device requests in the bid.
+	if offered != nil && !reflect.DeepEqual(offered.Resources, sparams.Resources) {
 		return nil, false, true
 	}
 
@@ -209,12 +216,8 @@ func (inv *inventory) tryAdjust(
 		}
 	}
 
-	// Confidential compute: set runtime class for CPU-only CC (GPU path
-	// sets it in tryAdjustGPU) and reserve sidecar resources.
 	if teeType.IsCC() {
-		if sparams.RuntimeClass == "" {
-			sparams.RuntimeClass = builder.RuntimeClassForTEEType(string(teeType), string(teePlatform))
-		}
+		sparams.RuntimeClass = ccRuntimeClass
 
 		sidecarCPU := rtypes.NewResourceValue(uint64(builder.SidecarCPULimitMillicores))
 		if !nd.Resources.CPU.Quantity.SubMilliNLZ(sidecarCPU) {
@@ -222,7 +225,7 @@ func (inv *inventory) tryAdjust(
 		}
 
 		sidecarMemBytes := builder.SidecarMemoryLimitBytes
-		if sparams.RuntimeClass.Is(builder.WithGPU()) {
+		if teeType.IsGPU() {
 			sidecarMemBytes = builder.SidecarGPUMemoryLimitBytes
 		}
 		sidecarMem := rtypes.NewResourceValue(uint64(sidecarMemBytes)) //nolint:gosec // positive constant
@@ -263,91 +266,6 @@ func tryAdjustCPU(rp *inventoryV1.CPU, res *rtypes.CPU) bool {
 	return rp.Quantity.SubMilliNLZ(res.Units)
 }
 
-func tryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerParams, teeType ctypes.TEEType, teePlatform ctypes.TEEPlatform) bool {
-	reqCnt := res.Units.Value()
-
-	if reqCnt == 0 {
-		return true
-	}
-
-	if rp.Quantity.Available().Value() == 0 {
-		return false
-	}
-
-	attrs, err := cinventory.ParseGPUAttributes(res.Attributes)
-	if err != nil {
-		return false
-	}
-
-	for _, info := range rp.Info {
-		models, exists := attrs[info.Vendor]
-		if !exists {
-			continue
-		}
-
-		attr, exists := models.ExistsOrWildcard(info.Name)
-		if !exists {
-			continue
-		}
-
-		if attr != nil {
-			if (attr.RAM != "") && (attr.RAM != info.MemorySize) {
-				continue
-			}
-
-			if (attr.Interface != "") && (attr.Interface != ctypes.FilterGPUInterface(info.Interface)) {
-				continue
-			}
-		}
-
-		reqCnt--
-
-		if reqCnt == 0 {
-			vendor := strings.ToLower(info.Vendor)
-
-			if !rp.Quantity.SubNLZ(res.Units) {
-				return false
-			}
-
-			sParamsEnsureGPU(sparams)
-			sparams.Resources.GPU.Vendor = vendor
-			sparams.Resources.GPU.Model = info.Name
-
-			if teeType.IsCC() {
-				sparams.RuntimeClass = builder.RuntimeClassForTEEType(string(teeType), string(teePlatform))
-			} else {
-				switch vendor {
-				case builder.GPUVendorNvidia:
-					sparams.RuntimeClass = runtimeClassNvidia
-				default:
-				}
-			}
-
-			key := fmt.Sprintf("vendor/%s/model/%s", vendor, info.Name)
-			if attr != nil {
-				if attr.RAM != "" {
-					key = fmt.Sprintf("%s/ram/%s", key, attr.RAM)
-				}
-
-				if attr.Interface != "" {
-					key = fmt.Sprintf("%s/interface/%s", key, attr.Interface)
-				}
-			}
-
-			res.Attributes = attrtypes.Attributes{
-				{
-					Key:   key,
-					Value: "true",
-				},
-			}
-
-			return true
-		}
-	}
-
-	return false
-}
-
 // tryAdjustInterconnect pins one interconnect HCA per GPU unit (the locked 1:1 invariant)
 // when the per-resource opt-in `gpu.attributes.interconnect=true` is set, and
 // stamps the SchedulerParams the workload builder later turns into a
@@ -368,7 +286,7 @@ func tryAdjustGPU(rp *inventoryV1.GPU, res *rtypes.GPU, sparams *crd.SchedulerPa
 // true when res.GPU is non-nil with the interconnect=true attribute. The
 // chain-SDK SDL parser additionally rejects gpu.units==0 with interconnect=true.
 // tryAdjustInterconnect takes `required` as an explicit bool instead of
-// re-reading res.GPU.Attributes because tryAdjustGPU clobbers
+// re-reading res.GPU.Attributes because TryAdjustGPU clobbers
 // res.Attributes on the FIRST replica's pass (replaces the attribute
 // slice with a single synthesized vendor entry). On replica 2+, the
 // adjusted dup is taken from the already-clobbered slice, so a
@@ -424,23 +342,23 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 		cfg = opt(cfg)
 	}
 
-	origResources := reservation.Resources().GetResourceUnits()
-	resources := make(dvbeta.ResourceUnits, 0, len(origResources))
-	adjustedResources := make(dvbeta.ResourceUnits, 0, len(origResources))
-
-	for _, res := range origResources {
-		resources = append(resources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
-
-		adjustedResources = append(adjustedResources, dvbeta.ResourceUnit{
-			Resources: res.Resources.Dup(),
-			Count:     res.Count,
-		})
+	ccRuntimeClass, err := cinventory.RuntimeClassForAdjustment(cfg)
+	if err != nil {
+		return err
 	}
 
+	origResources, adjustedResources, err := cinventory.AdjustmentResources(reservation, cfg.Replay)
+	if err != nil {
+		return err
+	}
+	// Only the remaining counts change as replicas are placed.
+	resources := slices.Clone(origResources)
+
 	cparams := make(crd.ReservationClusterSettings)
+	var offered crd.ReservationClusterSettings
+	if cfg.Replay && len(reservation.GetAllocatedResources()) != 0 {
+		offered, _ = reservation.ClusterParams().(crd.ReservationClusterSettings)
+	}
 
 	currInventory := inv.sanitizedDup()
 
@@ -450,7 +368,7 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 	requiredFabric, _ := PlacementRequiredFabric(reservation.Resources())
 
 	// Per-resource interconnect opt-in flag + group label, both from one
-	// attribute walk. Read from origResources because tryAdjustGPU mutates
+	// attribute walk. Read from origResources because TryAdjustGPU mutates
 	// res.GPU.Attributes on each pass, dropping the interconnect opt-in.
 	// For services with count > 1 the second-and-later replica's adjusted
 	// slice is a Dup of the already-clobbered state, so re-reading
@@ -480,10 +398,12 @@ func (inv *inventory) Adjust(reservation ctypes.ReservationGroup, opts ...ctypes
 	// a rejection on any subsequent gate never touches it.
 	groupClaims := map[string]map[int]bool{}
 
-	var err error
-
 nodes:
 	for nodeIdx := range currInventory.Nodes {
+		name := currInventory.Nodes[nodeIdx].Name
+		if cfg.ExcludedNodes[name] {
+			continue
+		}
 		for i := len(resources) - 1; i >= 0; i-- {
 			adjustedGroup := false
 
@@ -497,7 +417,10 @@ nodes:
 			}
 
 			for ; resources[i].Count > 0; resources[i].Count-- {
-				sparams, nStatus, cStatus := currInventory.tryAdjust(nodeIdx, adjusted, cfg.TEEType, cfg.TEEPlatform, requiredFabric, requiresInterconnect[i], interconnectGroup[i], groupClaims)
+				sparams, nStatus, cStatus := currInventory.tryAdjust(
+					nodeIdx, adjusted, cfg.TEEType, ccRuntimeClass, offered[adjusted.ID],
+					requiredFabric, requiresInterconnect[i], interconnectGroup[i], groupClaims,
+				)
 				if !cStatus {
 					// cannot satisfy cluster-wide resources, stop lookup
 					break nodes
@@ -506,6 +429,9 @@ nodes:
 				if !nStatus {
 					// cannot satisfy node-wide resources, try with next node
 					continue nodes
+				}
+				if cfg.SelectedNodes != nil {
+					cfg.SelectedNodes[name] = true
 				}
 
 				// at this point we expect all replicas of the same service to produce
@@ -541,8 +467,10 @@ nodes:
 			inv.sanitized = *currInventory.Cluster.Dup()
 		}
 
-		reservation.SetAllocatedResources(adjustedResources)
-		reservation.SetClusterParams(cparams)
+		if !cfg.Replay {
+			reservation.SetAllocatedResources(adjustedResources)
+			reservation.SetClusterParams(cparams)
+		}
 
 		return nil
 	}
@@ -637,14 +565,6 @@ func (inv *inventory) Metrics() inventoryV1.Metrics {
 	}
 
 	return ret
-}
-
-func sParamsEnsureGPU(sparams *crd.SchedulerParams) {
-	sParamsEnsureResources(sparams)
-
-	if sparams.Resources.GPU == nil {
-		sparams.Resources.GPU = &crd.SchedulerResourceGPU{}
-	}
 }
 
 func sParamsEnsureResources(sparams *crd.SchedulerParams) {
