@@ -269,6 +269,10 @@ func (c *ceph) run(startch chan<- struct{}) error {
 							if sc.clusterID == "" {
 								log.Info("StorageClass does not have \"clusterID\" parameter set", "storage_class", obj.Name)
 							}
+
+							if !sc.isAkashManaged {
+								log.Info("StorageClass excluded from inventory: label is not set to \"true\"", "storage_class", obj.Name, "label", builder.AkashManagedLabelName)
+							}
 						}
 
 					case watch.Deleted:
