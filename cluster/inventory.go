@@ -819,7 +819,9 @@ loop:
 					}
 
 					allocatedPrev := res.allocated
-					res.allocated = ev.Status == event.ClusterDeploymentDeployed
+					if ev.Status != event.ClusterDeploymentUpdated {
+						res.allocated = ev.Status == event.ClusterDeploymentDeployed
+					}
 
 					if res.allocated != allocatedPrev {
 						externalPortCount := reservationCountEndpoints(res)
