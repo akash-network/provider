@@ -210,6 +210,10 @@ func (c *rancher) run(startch chan<- struct{}) error {
 						sc.isAkashManaged, _ = strconv.ParseBool(lblVal)
 						scs[obj.Name] = sc
 
+						if sc.isRancher && !sc.isAkashManaged {
+							log.Info("StorageClass excluded from inventory: label is not set to \"true\"", "storage_class", obj.Name, "label", builder.AkashManagedLabelName)
+						}
+
 						scList, _ := kc.StorageV1().StorageClasses().List(c.ctx, metav1.ListOptions{})
 						if len(scList.Items) == len(scs) && pvWatcher == nil {
 							var err error
