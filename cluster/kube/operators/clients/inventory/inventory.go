@@ -117,7 +117,7 @@ func (inv *inventory) tryAdjust(
 	requiresInterconnect bool,
 	interconnectGroup string,
 	groupClaims map[string]map[int]bool,
-) (*crd.SchedulerParams, bool, bool) {
+) (_ *crd.SchedulerParams, fits bool, _ bool) {
 	// AKT-443: enforce per-interconnect_group node separation at fit time.
 	// Resources sharing a group label must land on distinct nodes (so the
 	// workload builder's pod anti-affinity is satisfiable). Reject the
@@ -151,6 +151,12 @@ func (inv *inventory) tryAdjust(
 		return nil, false, true
 	}
 
+	gpuAttrs := res.GPU.Attributes
+	defer func() {
+		if !fits {
+			res.GPU.Attributes = gpuAttrs
+		}
+	}()
 	if !cinventory.TryAdjustGPU(&nd.Resources.GPU, res.GPU, sparams) {
 		return nil, false, true
 	}
