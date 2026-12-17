@@ -114,7 +114,7 @@ func requireOwner(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims := requestClaims(r)
 
-		if claims.IssuerAddress().Empty() {
+		if claims == nil || claims.IssuerAddress().Empty() {
 			DefaultErrorHandler(w, r, httperror.ErrUnauthorized)
 			return
 		}

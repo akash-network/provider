@@ -91,6 +91,8 @@ func prepareAuthMiddleware(logger log.Logger) mux.MiddlewareFunc {
 	}
 }
 
+var errProviderNotSet = httperror.NewHttpError(http.StatusInternalServerError, errors.New("provider address is not set"))
+
 // authorizeProviderMiddleware is an HTTP middleware that checks if a request is authorized
 // based on the claims and provider context, returning an appropriate error if unauthorized.
 func authorizeProviderMiddleware(next http.Handler) http.Handler {
@@ -98,13 +100,13 @@ func authorizeProviderMiddleware(next http.Handler) http.Handler {
 		provider := requestProvider(r)
 		claims := requestClaims(r)
 
-		var err error
-		if !claims.AuthorizeForProvider(provider) {
-			err = httperror.ErrUnauthorized
+		if provider == nil {
+			DefaultErrorHandler(w, r, errProviderNotSet)
+			return
 		}
 
-		if err != nil {
-			DefaultErrorHandler(w, r, err)
+		if claims == nil || !claims.AuthorizeForProvider(provider) {
+			DefaultErrorHandler(w, r, httperror.ErrUnauthorized)
 			return
 		}
 
