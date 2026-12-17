@@ -32,6 +32,7 @@ func TestMonitorInstantiate(t *testing.T) {
 
 	statusResult := &apclient.LeaseStatus{}
 	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil)
 	mySession := session.New(myLog, nil, nil, -1)
 
 	lc := lifecycle.New()
@@ -78,6 +79,7 @@ func TestMonitorSendsClusterDeploymentPending(t *testing.T) {
 	group.Services[0].Expose[0].ExternalPort = 2000
 	group.Services[0].Expose[0].Proto = manifest.TCP
 	group.Services[0].Expose[0].Port = 40000
+	group.Services[0].Count = 1
 	client := &cmocks.Client{}
 	deployment := &ctypes.Deployment{
 		Lid:    testutil.LeaseID(t),
@@ -86,6 +88,7 @@ func TestMonitorSendsClusterDeploymentPending(t *testing.T) {
 
 	statusResult := make(map[string]*apclient.ServiceStatus)
 	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil)
 	mySession := session.New(myLog, nil, nil, -1)
 
 	sub, err := bus.Subscribe()
@@ -107,6 +110,53 @@ func TestMonitorSendsClusterDeploymentPending(t *testing.T) {
 	result := ev.(event.ClusterDeployment)
 	require.Equal(t, deployment.LeaseID(), result.LeaseID)
 	require.Equal(t, event.ClusterDeploymentPending, result.Status)
+
+	monitor.lc.Shutdown(nil)
+}
+
+func TestMonitorSendsClusterDeploymentDeployedWhenUnhealthyPodsAreScheduled(t *testing.T) {
+	const serviceName = "test"
+	myLog := testutil.Logger(t)
+	bus := pubsub.NewBus()
+
+	group := &manifest.Group{}
+	group.Services = make(manifest.Services, 1)
+	group.Services[0].Name = serviceName
+	group.Services[0].Expose = make([]manifest.ServiceExpose, 1)
+	group.Services[0].Expose[0].ExternalPort = 2000
+	group.Services[0].Expose[0].Proto = manifest.TCP
+	group.Services[0].Expose[0].Port = 40000
+	group.Services[0].Count = 1
+	client := &cmocks.Client{}
+	deployment := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: group,
+	}
+
+	statusResult := make(map[string]*apclient.ServiceStatus)
+	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{serviceName: 1}, nil)
+	mySession := session.New(myLog, nil, nil, -1)
+
+	sub, err := bus.Subscribe()
+	require.NoError(t, err)
+	lc := lifecycle.New()
+	myDeploymentManager := &deploymentManager{
+		bus:        bus,
+		session:    mySession,
+		client:     client,
+		deployment: deployment,
+		log:        myLog,
+		lc:         lc,
+		config:     NewDefaultConfig(),
+	}
+	monitor := newDeploymentMonitor(myDeploymentManager)
+	require.NotNil(t, monitor)
+
+	ev := <-sub.Events()
+	result := ev.(event.ClusterDeployment)
+	require.Equal(t, deployment.LeaseID(), result.LeaseID)
+	require.Equal(t, event.ClusterDeploymentDeployed, result.Status)
 
 	monitor.lc.Shutdown(nil)
 }
@@ -143,6 +193,7 @@ func TestMonitorSendsClusterDeploymentDeployed(t *testing.T) {
 		AvailableReplicas:  0,
 	}
 	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{serviceName: 3}, nil)
 	mySession := session.New(myLog, nil, nil, -1)
 
 	sub, err := bus.Subscribe()
@@ -164,6 +215,49 @@ func TestMonitorSendsClusterDeploymentDeployed(t *testing.T) {
 	result := ev.(event.ClusterDeployment)
 	require.Equal(t, deployment.LeaseID(), result.LeaseID)
 	require.Equal(t, event.ClusterDeploymentDeployed, result.Status)
+
+	monitor.lc.Shutdown(nil)
+}
+
+func TestMonitorSendsClusterDeploymentPendingWhenAvailablePodsAreNotScheduled(t *testing.T) {
+	const serviceName = "test"
+	myLog := testutil.Logger(t)
+	bus := pubsub.NewBus()
+
+	group := &manifest.Group{Services: manifest.Services{{Name: serviceName, Count: 1}}}
+	client := &cmocks.Client{}
+	deployment := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: group,
+	}
+
+	statusResult := map[string]*apclient.ServiceStatus{serviceName: {Name: serviceName, Available: 1, Total: 1}}
+	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil).Once()
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{serviceName: 1}, nil)
+
+	config := NewDefaultConfig()
+	config.MonitorRetryPeriod = 10 * time.Millisecond
+	config.MonitorRetryPeriodJitter = time.Millisecond
+
+	sub, err := bus.Subscribe()
+	require.NoError(t, err)
+	monitor := newDeploymentMonitor(&deploymentManager{
+		bus:        bus,
+		session:    session.New(myLog, nil, nil, -1),
+		client:     client,
+		deployment: deployment,
+		log:        myLog,
+		lc:         lifecycle.New(),
+		config:     config,
+	})
+
+	ev := <-sub.Events()
+	require.Equal(t, event.ClusterDeploymentPending, ev.(event.ClusterDeployment).Status)
+
+	// the monitor keeps checking until the pods are on a node
+	ev = <-sub.Events()
+	require.Equal(t, event.ClusterDeploymentDeployed, ev.(event.ClusterDeployment).Status)
 
 	monitor.lc.Shutdown(nil)
 }

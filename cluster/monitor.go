@@ -102,20 +102,24 @@ loop:
 				m.log.Error("monitor check", "err", err)
 			}
 
-			var currStatus event.ClusterDeploymentStatus
+			check := result.Value().(monitorCheck)
+			healthy := check.healthy
 
-			healthy := result.Value().(bool)
+			currStatus := event.ClusterDeploymentPending
+			if check.scheduled {
+				currStatus = event.ClusterDeploymentDeployed
+			}
 
 			if healthy {
-				currStatus = event.ClusterDeploymentDeployed
-
 				m.attempts = 0
-				tickch = m.scheduleHealthcheck()
+				if check.scheduled {
+					tickch = m.scheduleHealthcheck()
+				} else {
+					tickch = m.scheduleRetry()
+				}
 
 				deploymentHealthCheckCounter.WithLabelValues("up").Inc()
 			} else {
-				currStatus = event.ClusterDeploymentPending
-
 				deploymentHealthCheckCounter.WithLabelValues("down").Inc()
 				m.log.Info("check result", "ok", false, "attempt", m.attempts)
 			}
@@ -158,14 +162,21 @@ func (m *deploymentMonitor) runCheck(ctx context.Context) <-chan runner.Result {
 	})
 }
 
-func (m *deploymentMonitor) doCheck(ctx context.Context) (bool, error) {
+// monitorCheck reports a lease's health and whether its pods are on nodes.
+// Scheduled pods already count against node capacity, even when they are crashing.
+type monitorCheck struct {
+	healthy   bool
+	scheduled bool
+}
+
+func (m *deploymentMonitor) doCheck(ctx context.Context) (monitorCheck, error) {
 	ctx = fromctx.ApplyToContext(ctx, m.config.ClusterSettings)
 
 	status, err := m.client.LeaseStatus(ctx, m.deployment.LeaseID())
 
 	if err != nil {
 		m.log.Error("lease status", "err", err)
-		return false, err
+		return monitorCheck{}, err
 	}
 
 	badsvc := 0
@@ -189,7 +200,26 @@ func (m *deploymentMonitor) doCheck(ctx context.Context) (bool, error) {
 		}
 	}
 
-	return badsvc == 0, nil
+	healthy := badsvc == 0
+
+	return monitorCheck{healthy: healthy, scheduled: m.podsScheduled(ctx, healthy)}, nil
+}
+
+// podsScheduled falls back to the lease's health when the pods cannot be listed.
+func (m *deploymentMonitor) podsScheduled(ctx context.Context, healthy bool) bool {
+	scheduled, err := m.client.ScheduledPods(ctx, m.deployment.LeaseID())
+	if err != nil {
+		m.log.Error("scheduled pods", "err", err)
+		return healthy
+	}
+
+	for _, spec := range m.deployment.ManifestGroup().Services {
+		if scheduled[spec.Name] < spec.Count {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (m *deploymentMonitor) runCloseLease(ctx context.Context) <-chan runner.Result {

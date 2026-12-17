@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"time"
+
 	dtypes "pkg.akt.dev/go/node/deployment/v1beta4"
 	mtypes "pkg.akt.dev/go/node/market/v1"
 	rtypes "pkg.akt.dev/go/node/types/resources/v1beta4"
@@ -23,6 +25,7 @@ type reservation struct {
 	clusterParams     interface{}
 	endpointQuantity  uint
 	allocated         bool
+	deployedAt        time.Time
 	ipsConfirmed      bool
 	teeType           ctypes.TEEType
 	restoreErr        error

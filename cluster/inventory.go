@@ -772,6 +772,42 @@ func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservat
 	invch := is.clients.inventory.ResultChan()
 	var reservech <-chan inventoryRequest
 
+	setAllocated := func(res *reservation, allocated bool) {
+		res.allocated = allocated
+		res.deployedAt = time.Time{}
+		if allocated {
+			is.availableExternalPorts -= reservationCountEndpoints(res)
+		} else {
+			is.availableExternalPorts += reservationCountEndpoints(res)
+		}
+		is.log.Debug("reservation status update",
+			"oid", res.OrderID(),
+			"group_name", res.Resources().GetName(),
+			"allocated", allocated)
+	}
+
+	// A deployed lease keeps its reservation until a snapshot taken after its
+	// pods were scheduled arrives, or the settle period passes without one.
+	var settlech <-chan time.Time
+	settle := func(age time.Duration) {
+		settlech = nil
+		wait := time.Duration(0)
+		for _, res := range state.reservations {
+			if res.deployedAt.IsZero() {
+				continue
+			}
+			left := age - time.Since(res.deployedAt)
+			if left <= 0 {
+				setAllocated(res, true)
+			} else if wait == 0 || left < wait {
+				wait = left
+			}
+		}
+		if wait > 0 {
+			settlech = time.After(wait)
+		}
+	}
+
 	resumeProcessingReservations := func() {
 		reservech = is.reservech
 	}
@@ -818,25 +854,26 @@ loop:
 						continue
 					}
 
-					allocatedPrev := res.allocated
-					if ev.Status != event.ClusterDeploymentUpdated {
-						res.allocated = ev.Status == event.ClusterDeploymentDeployed
-					}
-
-					if res.allocated != allocatedPrev {
-						externalPortCount := reservationCountEndpoints(res)
-						if ev.Status == event.ClusterDeploymentDeployed {
-							is.availableExternalPorts -= externalPortCount
-						} else {
-							is.availableExternalPorts += externalPortCount
+					switch ev.Status {
+					case event.ClusterDeploymentDeployed:
+						if res.allocated || !res.deployedAt.IsZero() {
+							break
 						}
-
-						is.log.Debug("reservation status update",
-							"oid", res.OrderID(),
-							"group_name", res.Resources().GetName(),
-							"allocated", res.allocated)
-
-						refreshPending()
+						if is.config.InventorySettlePeriod <= 0 {
+							setAllocated(res, true)
+							refreshPending()
+							break
+						}
+						res.deployedAt = time.Now()
+						if settlech == nil {
+							settlech = time.After(is.config.InventorySettlePeriod)
+						}
+					case event.ClusterDeploymentPending:
+						res.deployedAt = time.Time{}
+						if res.allocated {
+							setAllocated(res, false)
+							refreshPending()
+						}
 					}
 
 					break
@@ -925,12 +962,17 @@ loop:
 				continue
 			}
 
+			settle(0)
+
 			select {
 			case <-invupch:
 			default:
 			}
 
 			invupch <- inv
+		case <-settlech:
+			settle(is.config.InventorySettlePeriod)
+			refreshPending()
 		case inv := <-invupch:
 			currinv = inv.Dup()
 			state.inventory = inv
@@ -1018,8 +1060,8 @@ func (is *inventoryService) runCheck(ctx context.Context, state *inventoryServic
 	confirm := make([]confirmationItem, 0, len(state.reservations))
 
 	for _, entry := range state.reservations {
-		// Skip anything already confirmed or not allocated
-		if entry.ipsConfirmed || !entry.allocated {
+		// Skip anything already confirmed or not deployed
+		if entry.ipsConfirmed || (!entry.allocated && entry.deployedAt.IsZero()) {
 			continue
 		}
 
