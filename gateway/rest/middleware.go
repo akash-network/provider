@@ -36,40 +36,45 @@ func withValue(req *http.Request, key contextKey, val any) *http.Request {
 	return req.WithContext(context.WithValue(req.Context(), key, val))
 }
 
+func requestValue[T any](req *http.Request, key contextKey) T {
+	val, _ := req.Context().Value(key).(T)
+	return val
+}
+
 func requestLeaseID(req *http.Request) mtypes.LeaseID {
-	return req.Context().Value(leaseContextKey).(mtypes.LeaseID)
+	return requestValue[mtypes.LeaseID](req, leaseContextKey)
 }
 
 func requestLogFollow(req *http.Request) bool {
-	return req.Context().Value(logFollowContextKey).(bool)
+	return requestValue[bool](req, logFollowContextKey)
 }
 
 func requestLogTailLines(req *http.Request) *int64 {
-	return req.Context().Value(tailLinesContextKey).(*int64)
+	return requestValue[*int64](req, tailLinesContextKey)
 }
 
 func requestService(req *http.Request) string {
-	return req.Context().Value(serviceContextKey).(string)
+	return requestValue[string](req, serviceContextKey)
 }
 
 func requestServices(req *http.Request) string {
-	return req.Context().Value(servicesContextKey).(string)
+	return requestValue[string](req, servicesContextKey)
 }
 
 func requestProvider(req *http.Request) sdk.Address {
-	return req.Context().Value(providerContextKey).(sdk.Address)
+	return requestValue[sdk.Address](req, providerContextKey)
 }
 
 func requestOwner(req *http.Request) sdk.Address {
-	return req.Context().Value(ownerContextKey).(sdk.Address)
+	return requestValue[sdk.Address](req, ownerContextKey)
 }
 
 func requestClaims(req *http.Request) *ajwt.Claims {
-	return req.Context().Value(claimsContextKey).(*ajwt.Claims)
+	return requestValue[*ajwt.Claims](req, claimsContextKey)
 }
 
 func requestDeploymentID(req *http.Request) dtypes.DeploymentID {
-	return req.Context().Value(deploymentContextKey).(dtypes.DeploymentID)
+	return requestValue[dtypes.DeploymentID](req, deploymentContextKey)
 }
 
 func requireEndpointScopeForDeploymentID(scope ajwt.PermissionScope) mux.MiddlewareFunc {
@@ -109,7 +114,7 @@ func requireOwner(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims := requestClaims(r)
 
-		if claims.IssuerAddress().Empty() {
+		if claims == nil || claims.IssuerAddress().Empty() {
 			DefaultErrorHandler(w, r, httperror.ErrUnauthorized)
 			return
 		}
