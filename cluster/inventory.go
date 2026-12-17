@@ -791,15 +791,20 @@ func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservat
 	var settlech <-chan time.Time
 	settle := func(age time.Duration) {
 		settlech = nil
+		wait := time.Duration(0)
 		for _, res := range state.reservations {
 			if res.deployedAt.IsZero() {
 				continue
 			}
-			if time.Since(res.deployedAt) >= age {
+			left := age - time.Since(res.deployedAt)
+			if left <= 0 {
 				setAllocated(res, true)
-			} else if settlech == nil {
-				settlech = time.After(is.config.InventorySettlePeriod)
+			} else if wait == 0 || left < wait {
+				wait = left
 			}
+		}
+		if wait > 0 {
+			settlech = time.After(wait)
 		}
 	}
 
@@ -1055,8 +1060,8 @@ func (is *inventoryService) runCheck(ctx context.Context, state *inventoryServic
 	confirm := make([]confirmationItem, 0, len(state.reservations))
 
 	for _, entry := range state.reservations {
-		// Skip anything already confirmed or not allocated
-		if entry.ipsConfirmed || !entry.allocated {
+		// Skip anything already confirmed or not deployed
+		if entry.ipsConfirmed || (!entry.allocated && entry.deployedAt.IsZero()) {
 			continue
 		}
 

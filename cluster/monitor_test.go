@@ -233,7 +233,12 @@ func TestMonitorSendsClusterDeploymentPendingWhenAvailablePodsAreNotScheduled(t 
 
 	statusResult := map[string]*apclient.ServiceStatus{serviceName: {Name: serviceName, Available: 1, Total: 1}}
 	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
-	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil).Once()
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{serviceName: 1}, nil)
+
+	config := NewDefaultConfig()
+	config.MonitorRetryPeriod = 10 * time.Millisecond
+	config.MonitorRetryPeriodJitter = time.Millisecond
 
 	sub, err := bus.Subscribe()
 	require.NoError(t, err)
@@ -244,11 +249,15 @@ func TestMonitorSendsClusterDeploymentPendingWhenAvailablePodsAreNotScheduled(t 
 		deployment: deployment,
 		log:        myLog,
 		lc:         lifecycle.New(),
-		config:     NewDefaultConfig(),
+		config:     config,
 	})
 
 	ev := <-sub.Events()
 	require.Equal(t, event.ClusterDeploymentPending, ev.(event.ClusterDeployment).Status)
+
+	// the monitor keeps checking until the pods are on a node
+	ev = <-sub.Events()
+	require.Equal(t, event.ClusterDeploymentDeployed, ev.(event.ClusterDeployment).Status)
 
 	monitor.lc.Shutdown(nil)
 }

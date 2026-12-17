@@ -112,7 +112,11 @@ loop:
 
 			if healthy {
 				m.attempts = 0
-				tickch = m.scheduleHealthcheck()
+				if check.scheduled {
+					tickch = m.scheduleHealthcheck()
+				} else {
+					tickch = m.scheduleRetry()
+				}
 
 				deploymentHealthCheckCounter.WithLabelValues("up").Inc()
 			} else {
