@@ -488,6 +488,81 @@ func TestInventory_ClusterDeploymentUpdatedKeepsAllocation(t *testing.T) {
 	<-inv.lc.Done()
 }
 
+func TestInventory_DeployedReservationHeldUntilInventorySettles(t *testing.T) {
+	group := manifest.Group{
+		Name: "nameForGroup",
+		Services: manifest.Services{{
+			Count: 1,
+			Resources: rtypes.Resources{
+				ID:      1,
+				CPU:     &rtypes.CPU{Units: rtypes.NewResourceValue(1)},
+				GPU:     &rtypes.GPU{Units: rtypes.NewResourceValue(0)},
+				Memory:  &rtypes.Memory{Quantity: rtypes.NewResourceValue(unit.Gi)},
+				Storage: []rtypes.Storage{{Name: "default", Quantity: rtypes.NewResourceValue(unit.Gi)}},
+			},
+		}},
+	}
+
+	run := func(t *testing.T, settle time.Duration, refresh bool) {
+		lid := testutil.LeaseID(t)
+		bus := pubsub.NewBus()
+		subscriber, err := bus.Subscribe()
+		require.NoError(t, err)
+
+		deployment := &cmockstypes.IDeployment{}
+		deployment.On("LeaseID").Return(lid)
+		deployment.On("ManifestGroup").Return(&group)
+		deployment.On("ClusterParams").Return(crd.ClusterSettings{})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		nullInv := cinventory.NewNull(ctx, "nodeA")
+		ctx = context.WithValue(ctx, fromctx.CtxKeyPubSub, tpubsub.New(ctx, 1000))
+		ctx = context.WithValue(ctx, fromctx.CtxKeyKubeClientSet, kubernetes.Interface(kfake.NewClientset()))
+		ctx = context.WithValue(ctx, fromctx.CtxKeyAkashClientSet, aclient.Interface(afake.NewClientset()))
+		ctx = context.WithValue(ctx, cfromctx.CtxKeyClientInventory, nullInv)
+
+		inv, err := newInventoryService(
+			ctx,
+			Config{InventoryResourcePollPeriod: time.Second, InventoryExternalPortQuantity: 1000, InventorySettlePeriod: settle},
+			testutil.Logger(t),
+			subscriber,
+			&cmocks.Client{},
+			waiter.NewNullWaiter(),
+			[]ctypes.IDeployment{deployment})
+		require.NoError(t, err)
+
+		active := func() int {
+			status, err := inv.status(context.Background())
+			if err != nil {
+				return -1
+			}
+			return len(status.Active)
+		}
+
+		// reserve is only served once the first snapshot is in
+		_, err = inv.reserve(testutil.LeaseID(t).OrderID(), group)
+		require.NoError(t, err)
+
+		require.NoError(t, bus.Publish(event.ClusterDeployment{
+			LeaseID: lid,
+			Group:   &manifest.Group{Name: group.Name},
+			Status:  event.ClusterDeploymentDeployed,
+		}))
+
+		if refresh {
+			require.Never(t, func() bool { return active() == 1 }, time.Second, 50*time.Millisecond)
+			nullInv.Commit(group)
+		}
+		require.Eventually(t, func() bool { return active() == 1 }, 10*time.Second, 50*time.Millisecond)
+
+		cancel()
+		<-inv.lc.Done()
+	}
+
+	t.Run("fresh snapshot", func(t *testing.T) { run(t, time.Hour, true) })
+	t.Run("settle period", func(t *testing.T) { run(t, 200*time.Millisecond, false) })
+}
+
 func TestInventory_StatusV1ReportsLeasedIPResourcePair(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -196,18 +196,17 @@ func (m *deploymentMonitor) doCheck(ctx context.Context) (monitorCheck, error) {
 		}
 	}
 
-	if badsvc == 0 {
-		return monitorCheck{healthy: true, scheduled: true}, nil
-	}
+	healthy := badsvc == 0
 
-	return monitorCheck{scheduled: m.podsScheduled(ctx)}, nil
+	return monitorCheck{healthy: healthy, scheduled: m.podsScheduled(ctx, healthy)}, nil
 }
 
-func (m *deploymentMonitor) podsScheduled(ctx context.Context) bool {
+// podsScheduled falls back to the lease's health when the pods cannot be listed.
+func (m *deploymentMonitor) podsScheduled(ctx context.Context, healthy bool) bool {
 	scheduled, err := m.client.ScheduledPods(ctx, m.deployment.LeaseID())
 	if err != nil {
 		m.log.Error("scheduled pods", "err", err)
-		return false
+		return healthy
 	}
 
 	for _, spec := range m.deployment.ManifestGroup().Services {

@@ -32,6 +32,7 @@ func TestMonitorInstantiate(t *testing.T) {
 
 	statusResult := &apclient.LeaseStatus{}
 	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil)
 	mySession := session.New(myLog, nil, nil, -1)
 
 	lc := lifecycle.New()
@@ -192,6 +193,7 @@ func TestMonitorSendsClusterDeploymentDeployed(t *testing.T) {
 		AvailableReplicas:  0,
 	}
 	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{serviceName: 3}, nil)
 	mySession := session.New(myLog, nil, nil, -1)
 
 	sub, err := bus.Subscribe()
@@ -213,6 +215,40 @@ func TestMonitorSendsClusterDeploymentDeployed(t *testing.T) {
 	result := ev.(event.ClusterDeployment)
 	require.Equal(t, deployment.LeaseID(), result.LeaseID)
 	require.Equal(t, event.ClusterDeploymentDeployed, result.Status)
+
+	monitor.lc.Shutdown(nil)
+}
+
+func TestMonitorSendsClusterDeploymentPendingWhenAvailablePodsAreNotScheduled(t *testing.T) {
+	const serviceName = "test"
+	myLog := testutil.Logger(t)
+	bus := pubsub.NewBus()
+
+	group := &manifest.Group{Services: manifest.Services{{Name: serviceName, Count: 1}}}
+	client := &cmocks.Client{}
+	deployment := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: group,
+	}
+
+	statusResult := map[string]*apclient.ServiceStatus{serviceName: {Name: serviceName, Available: 1, Total: 1}}
+	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil)
+
+	sub, err := bus.Subscribe()
+	require.NoError(t, err)
+	monitor := newDeploymentMonitor(&deploymentManager{
+		bus:        bus,
+		session:    session.New(myLog, nil, nil, -1),
+		client:     client,
+		deployment: deployment,
+		log:        myLog,
+		lc:         lifecycle.New(),
+		config:     NewDefaultConfig(),
+	})
+
+	ev := <-sub.Events()
+	require.Equal(t, event.ClusterDeploymentPending, ev.(event.ClusterDeployment).Status)
 
 	monitor.lc.Shutdown(nil)
 }
