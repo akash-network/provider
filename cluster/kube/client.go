@@ -959,7 +959,32 @@ func kubeSelectorForLease(dst *strings.Builder, lID mtypes.LeaseID) {
 	_, _ = fmt.Fprintf(dst, ",%s=%d", builder.AkashLeaseOSeqLabelName, lID.OSeq)
 }
 
-func newEventsFeedList(ctx context.Context, events []eventsv1.Event) ctypes.EventsWatcher {
+// serviceEventFilter reports whether an event is about one of the services.
+// Events carry no service label, so the object they are about is matched by
+// name against the services of the lease, longest name first.
+func serviceEventFilter(leaseServices []string, services string) func(*eventsv1.Event) bool {
+	if services == "" {
+		return func(*eventsv1.Event) bool { return true }
+	}
+
+	wanted := make(map[string]bool)
+	for svc := range strings.SplitSeq(services, ",") {
+		wanted[strings.TrimSpace(svc)] = true
+	}
+
+	return func(evt *eventsv1.Event) bool {
+		name, owner := evt.Regarding.Name, ""
+		for _, svc := range leaseServices {
+			if len(svc) > len(owner) && (name == svc || strings.HasPrefix(name, svc+"-")) {
+				owner = svc
+			}
+		}
+
+		return owner != "" && wanted[owner]
+	}
+}
+
+func newEventsFeedList(ctx context.Context, events []eventsv1.Event, keep func(*eventsv1.Event) bool) ctypes.EventsWatcher {
 	wtch := ctypes.NewEventsFeed(ctx)
 
 	go func() {
@@ -967,6 +992,10 @@ func newEventsFeedList(ctx context.Context, events []eventsv1.Event) ctypes.Even
 
 	done:
 		for _, evt := range events {
+			if !keep(&evt) {
+				continue
+			}
+
 			if !wtch.SendEvent(&evt) {
 				break done
 			}
@@ -976,7 +1005,7 @@ func newEventsFeedList(ctx context.Context, events []eventsv1.Event) ctypes.Even
 	return wtch
 }
 
-func newEventsFeedWatch(ctx context.Context, events watch.Interface) ctypes.EventsWatcher {
+func newEventsFeedWatch(ctx context.Context, events watch.Interface, keep func(*eventsv1.Event) bool) ctypes.EventsWatcher {
 	wtch := ctypes.NewEventsFeed(ctx)
 
 	go func() {
@@ -993,6 +1022,10 @@ func newEventsFeedWatch(ctx context.Context, events watch.Interface) ctypes.Even
 					break done
 				}
 				evt := obj.Object.(*eventsv1.Event)
+				if !keep(evt) {
+					continue
+				}
+
 				if !wtch.SendEvent(evt) {
 					break done
 				}
@@ -1011,9 +1044,22 @@ func (c *client) LeaseEvents(ctx context.Context, lid mtypes.LeaseID, services s
 	}
 
 	listOpts := metav1.ListOptions{}
+
+	var leaseServices []string
 	if len(services) != 0 {
-		listOpts.LabelSelector = fmt.Sprintf(builder.AkashManifestServiceLabelName+" in (%s)", services)
+		mani, err := wrapKubeCall("manifests-get", func() (*crd.Manifest, error) {
+			return c.ac.AkashV2beta2().Manifests(c.ns).Get(ctx, builder.LidNS(lid), metav1.GetOptions{})
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		for _, svc := range mani.Spec.Group.Services {
+			leaseServices = append(leaseServices, svc.Name)
+		}
 	}
+
+	keep := serviceEventFilter(leaseServices, services)
 
 	var wtch ctypes.EventsWatcher
 	if follow {
@@ -1025,7 +1071,7 @@ func (c *client) LeaseEvents(ctx context.Context, lid mtypes.LeaseID, services s
 			return nil, err
 		}
 
-		wtch = newEventsFeedWatch(ctx, watcher)
+		wtch = newEventsFeedWatch(ctx, watcher, keep)
 	} else {
 		list, err := wrapKubeCall("events-list", func() (*eventsv1.EventList, error) {
 			return c.kc.EventsV1().Events(builder.LidNS(lid)).List(ctx, listOpts)
@@ -1035,7 +1081,7 @@ func (c *client) LeaseEvents(ctx context.Context, lid mtypes.LeaseID, services s
 			return nil, err
 		}
 
-		wtch = newEventsFeedList(ctx, list.Items)
+		wtch = newEventsFeedList(ctx, list.Items, keep)
 	}
 
 	return wtch, nil
