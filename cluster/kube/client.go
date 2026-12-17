@@ -1437,6 +1437,10 @@ func (c *client) ScheduledPods(ctx context.Context, lid mtypes.LeaseID) (map[str
 
 	scheduled := make(map[string]uint32)
 	for _, pod := range pods.Items {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+
 		for _, cond := range pod.Status.Conditions {
 			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue {
 				scheduled[pod.Labels[builder.AkashManifestServiceLabelName]]++
