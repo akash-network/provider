@@ -44,6 +44,8 @@ var _ Client = (*nullClient)(nil)
 
 type ReadClient interface {
 	LeaseStatus(context.Context, mtypes.LeaseID) (map[string]*apclient.ServiceStatus, error)
+	// ScheduledPods returns, per service, how many of the lease's pods are bound to a node.
+	ScheduledPods(context.Context, mtypes.LeaseID) (map[string]uint32, error)
 	ForwardedPortStatus(context.Context, mtypes.LeaseID) (map[string][]apclient.ForwardedPortStatus, error)
 	LeaseEvents(context.Context, mtypes.LeaseID, string, bool) (ctypes.EventsWatcher, error)
 	LeaseLogs(context.Context, mtypes.LeaseID, string, bool, *int64) ([]*ctypes.ServiceLog, error)
@@ -197,6 +199,23 @@ func (c *nullClient) Deploy(ctx context.Context, deployment ctypes.IDeployment) 
 
 func (*nullClient) ForwardedPortStatus(_ context.Context, _ mtypes.LeaseID) (map[string][]apclient.ForwardedPortStatus, error) {
 	return nil, errNotImplemented
+}
+
+func (c *nullClient) ScheduledPods(_ context.Context, lid mtypes.LeaseID) (map[string]uint32, error) {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+
+	lease, ok := c.leases[mquery.LeasePath(lid)]
+	if !ok {
+		return nil, nil
+	}
+
+	resp := make(map[string]uint32)
+	for _, svc := range lease.group.Services {
+		resp[svc.Name] = svc.Count
+	}
+
+	return resp, nil
 }
 
 func (c *nullClient) LeaseStatus(_ context.Context, lid mtypes.LeaseID) (map[string]*apclient.ServiceStatus, error) {

@@ -428,6 +428,10 @@ func podKey(pod *corev1.Pod) string {
 }
 
 func isPodAllocated(status corev1.PodStatus) bool {
+	if status.Phase == corev1.PodSucceeded || status.Phase == corev1.PodFailed {
+		return false
+	}
+
 	for _, condition := range status.Conditions {
 		if condition.Type == corev1.PodScheduled {
 			return condition.Status == corev1.ConditionTrue
@@ -660,14 +664,21 @@ func (dp *nodeDiscovery) monitor() error {
 			case watch.Added:
 				fallthrough
 			case watch.Modified:
-				if _, exists := currPods[key]; !exists && isPodAllocated(obj.Status) {
+				pod, exists := currPods[key]
+				switch allocated := isPodAllocated(obj.Status); {
+				case allocated && !exists:
 					currPods[key] = *obj.DeepCopy()
 					addPodAllocatedResources(&node, obj)
+				case !allocated && exists:
+					subPodAllocatedResources(log, &node, &pod)
+					delete(currPods, key)
 				}
 			case watch.Deleted:
 				pod, exists := currPods[key]
 				if !exists {
-					log.Info("received pod delete event for item that does not exist. check node inventory logic, it's might have bug in it!")
+					if isPodAllocated(obj.Status) {
+						log.Info("received pod delete event for item that does not exist. check node inventory logic, it's might have bug in it!")
+					}
 					break
 				}
 

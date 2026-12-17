@@ -198,3 +198,19 @@ func TestGenerateLabels_Taints(t *testing.T) {
 		})
 	}
 }
+
+func TestIsPodAllocatedSkipsFinishedPods(t *testing.T) {
+	scheduled := []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+
+	tests := map[corev1.PodPhase]bool{
+		corev1.PodPending:   true,
+		corev1.PodRunning:   true,
+		corev1.PodSucceeded: false,
+		corev1.PodFailed:    false,
+	}
+	for phase, want := range tests {
+		require.Equal(t, want, isPodAllocated(corev1.PodStatus{Phase: phase, Conditions: scheduled}), phase)
+	}
+
+	require.False(t, isPodAllocated(corev1.PodStatus{Phase: corev1.PodPending}))
+}

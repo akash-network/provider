@@ -8,6 +8,7 @@ type Config struct {
 	InventoryResourcePollPeriod     time.Duration
 	InventoryResourceDebugFrequency uint
 	InventoryExternalPortQuantity   uint
+	InventorySettlePeriod           time.Duration
 	CPUCommitLevel                  float64
 	GPUCommitLevel                  float64
 	MemoryCommitLevel               float64
@@ -32,6 +33,7 @@ func NewDefaultConfig() Config {
 	return Config{
 		InventoryResourcePollPeriod:     time.Second * 5,
 		InventoryResourceDebugFrequency: 10,
+		InventorySettlePeriod:           time.Second * 15,
 		MonitorMaxRetries:               40,
 		MonitorRetryPeriod:              time.Second * 4, // nolint revive
 		MonitorRetryPeriodJitter:        time.Second * 15,
