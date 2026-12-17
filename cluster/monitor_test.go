@@ -78,6 +78,7 @@ func TestMonitorSendsClusterDeploymentPending(t *testing.T) {
 	group.Services[0].Expose[0].ExternalPort = 2000
 	group.Services[0].Expose[0].Proto = manifest.TCP
 	group.Services[0].Expose[0].Port = 40000
+	group.Services[0].Count = 1
 	client := &cmocks.Client{}
 	deployment := &ctypes.Deployment{
 		Lid:    testutil.LeaseID(t),
@@ -86,6 +87,7 @@ func TestMonitorSendsClusterDeploymentPending(t *testing.T) {
 
 	statusResult := make(map[string]*apclient.ServiceStatus)
 	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{}, nil)
 	mySession := session.New(myLog, nil, nil, -1)
 
 	sub, err := bus.Subscribe()
@@ -107,6 +109,53 @@ func TestMonitorSendsClusterDeploymentPending(t *testing.T) {
 	result := ev.(event.ClusterDeployment)
 	require.Equal(t, deployment.LeaseID(), result.LeaseID)
 	require.Equal(t, event.ClusterDeploymentPending, result.Status)
+
+	monitor.lc.Shutdown(nil)
+}
+
+func TestMonitorSendsClusterDeploymentDeployedWhenUnhealthyPodsAreScheduled(t *testing.T) {
+	const serviceName = "test"
+	myLog := testutil.Logger(t)
+	bus := pubsub.NewBus()
+
+	group := &manifest.Group{}
+	group.Services = make(manifest.Services, 1)
+	group.Services[0].Name = serviceName
+	group.Services[0].Expose = make([]manifest.ServiceExpose, 1)
+	group.Services[0].Expose[0].ExternalPort = 2000
+	group.Services[0].Expose[0].Proto = manifest.TCP
+	group.Services[0].Expose[0].Port = 40000
+	group.Services[0].Count = 1
+	client := &cmocks.Client{}
+	deployment := &ctypes.Deployment{
+		Lid:    testutil.LeaseID(t),
+		MGroup: group,
+	}
+
+	statusResult := make(map[string]*apclient.ServiceStatus)
+	client.On("LeaseStatus", mock.Anything, deployment.LeaseID()).Return(statusResult, nil)
+	client.On("ScheduledPods", mock.Anything, deployment.LeaseID()).Return(map[string]uint32{serviceName: 1}, nil)
+	mySession := session.New(myLog, nil, nil, -1)
+
+	sub, err := bus.Subscribe()
+	require.NoError(t, err)
+	lc := lifecycle.New()
+	myDeploymentManager := &deploymentManager{
+		bus:        bus,
+		session:    mySession,
+		client:     client,
+		deployment: deployment,
+		log:        myLog,
+		lc:         lc,
+		config:     NewDefaultConfig(),
+	}
+	monitor := newDeploymentMonitor(myDeploymentManager)
+	require.NotNil(t, monitor)
+
+	ev := <-sub.Events()
+	result := ev.(event.ClusterDeployment)
+	require.Equal(t, deployment.LeaseID(), result.LeaseID)
+	require.Equal(t, event.ClusterDeploymentDeployed, result.Status)
 
 	monitor.lc.Shutdown(nil)
 }

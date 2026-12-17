@@ -1427,6 +1427,26 @@ func (c *client) deploymentsForLease(ctx context.Context, lid mtypes.LeaseID) (m
 	return serviceStatus, nil
 }
 
+func (c *client) ScheduledPods(ctx context.Context, lid mtypes.LeaseID) (map[string]uint32, error) {
+	pods, err := wrapKubeCall("pods-list", func() (*corev1.PodList, error) {
+		return c.kc.CoreV1().Pods(builder.LidNS(lid)).List(ctx, metav1.ListOptions{})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", kubeclienterrors.ErrInternalError.Error(), err)
+	}
+
+	scheduled := make(map[string]uint32)
+	for _, pod := range pods.Items {
+		for _, cond := range pod.Status.Conditions {
+			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionTrue {
+				scheduled[pod.Labels[builder.AkashManifestServiceLabelName]]++
+			}
+		}
+	}
+
+	return scheduled, nil
+}
+
 func (c *client) KubeVersion() (*version.Info, error) {
 	return wrapKubeCall("discovery-serverversion", func() (*version.Info, error) {
 		return c.kc.Discovery().ServerVersion()

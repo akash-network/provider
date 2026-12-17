@@ -733,6 +733,74 @@ func (_c *ReadClient_ObserveIPState_Call) RunAndReturn(run func(ctx context.Cont
 	return _c
 }
 
+// ScheduledPods provides a mock function for the type ReadClient
+func (_mock *ReadClient) ScheduledPods(context1 context.Context, leaseID v1.LeaseID) (map[string]uint32, error) {
+	ret := _mock.Called(context1, leaseID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ScheduledPods")
+	}
+
+	var r0 map[string]uint32
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID) (map[string]uint32, error)); ok {
+		return returnFunc(context1, leaseID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID) map[string]uint32); ok {
+		r0 = returnFunc(context1, leaseID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(map[string]uint32)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, v1.LeaseID) error); ok {
+		r1 = returnFunc(context1, leaseID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// ReadClient_ScheduledPods_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ScheduledPods'
+type ReadClient_ScheduledPods_Call struct {
+	*mock.Call
+}
+
+// ScheduledPods is a helper method to define mock.On call
+//   - context1 context.Context
+//   - leaseID v1.LeaseID
+func (_e *ReadClient_Expecter) ScheduledPods(context1 interface{}, leaseID interface{}) *ReadClient_ScheduledPods_Call {
+	return &ReadClient_ScheduledPods_Call{Call: _e.mock.On("ScheduledPods", context1, leaseID)}
+}
+
+func (_c *ReadClient_ScheduledPods_Call) Run(run func(context1 context.Context, leaseID v1.LeaseID)) *ReadClient_ScheduledPods_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 v1.LeaseID
+		if args[1] != nil {
+			arg1 = args[1].(v1.LeaseID)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ReadClient_ScheduledPods_Call) Return(stringToUint32 map[string]uint32, err error) *ReadClient_ScheduledPods_Call {
+	_c.Call.Return(stringToUint32, err)
+	return _c
+}
+
+func (_c *ReadClient_ScheduledPods_Call) RunAndReturn(run func(context1 context.Context, leaseID v1.LeaseID) (map[string]uint32, error)) *ReadClient_ScheduledPods_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ServiceStatus provides a mock function for the type ReadClient
 func (_mock *ReadClient) ServiceStatus(context1 context.Context, leaseID v1.LeaseID, s string) (*rest.ServiceStatus, error) {
 	ret := _mock.Called(context1, leaseID, s)

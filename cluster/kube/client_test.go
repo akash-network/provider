@@ -844,3 +844,30 @@ func TestServiceStatusStatefulSetDetection(t *testing.T) {
 		})
 	}
 }
+
+func TestScheduledPodsCountsPodsBoundToNodes(t *testing.T) {
+	lid := testutil.LeaseID(t)
+	pod := func(name, service string, scheduled corev1.ConditionStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: builder.LidNS(lid),
+				Labels:    map[string]string{builder.AkashManifestServiceLabelName: service},
+			},
+			Status: corev1.PodStatus{
+				Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: scheduled}},
+			},
+		}
+	}
+
+	client := clientForTest(t, []runtime.Object{
+		pod("web-0", "web", corev1.ConditionTrue),
+		pod("web-1", "web", corev1.ConditionTrue),
+		pod("web-2", "web", corev1.ConditionFalse),
+		pod("db-0", "db", corev1.ConditionFalse),
+	}, nil)
+
+	scheduled, err := client.ScheduledPods(context.Background(), lid)
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint32{"web": 2}, scheduled)
+}

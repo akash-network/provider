@@ -109,6 +109,98 @@ func (_c *Client_AllHostnames_Call) RunAndReturn(run func(context1 context.Conte
 	return _c
 }
 
+// AttestationQuote provides a mock function for the type Client
+func (_mock *Client) AttestationQuote(ctx context.Context, lID v1.LeaseID, service string, podIndex uint, requestBody []byte) ([]byte, int, error) {
+	ret := _mock.Called(ctx, lID, service, podIndex, requestBody)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AttestationQuote")
+	}
+
+	var r0 []byte
+	var r1 int
+	var r2 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, uint, []byte) ([]byte, int, error)); ok {
+		return returnFunc(ctx, lID, service, podIndex, requestBody)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID, string, uint, []byte) []byte); ok {
+		r0 = returnFunc(ctx, lID, service, podIndex, requestBody)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]byte)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, v1.LeaseID, string, uint, []byte) int); ok {
+		r1 = returnFunc(ctx, lID, service, podIndex, requestBody)
+	} else {
+		r1 = ret.Get(1).(int)
+	}
+	if returnFunc, ok := ret.Get(2).(func(context.Context, v1.LeaseID, string, uint, []byte) error); ok {
+		r2 = returnFunc(ctx, lID, service, podIndex, requestBody)
+	} else {
+		r2 = ret.Error(2)
+	}
+	return r0, r1, r2
+}
+
+// Client_AttestationQuote_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AttestationQuote'
+type Client_AttestationQuote_Call struct {
+	*mock.Call
+}
+
+// AttestationQuote is a helper method to define mock.On call
+//   - ctx context.Context
+//   - lID v1.LeaseID
+//   - service string
+//   - podIndex uint
+//   - requestBody []byte
+func (_e *Client_Expecter) AttestationQuote(ctx interface{}, lID interface{}, service interface{}, podIndex interface{}, requestBody interface{}) *Client_AttestationQuote_Call {
+	return &Client_AttestationQuote_Call{Call: _e.mock.On("AttestationQuote", ctx, lID, service, podIndex, requestBody)}
+}
+
+func (_c *Client_AttestationQuote_Call) Run(run func(ctx context.Context, lID v1.LeaseID, service string, podIndex uint, requestBody []byte)) *Client_AttestationQuote_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 v1.LeaseID
+		if args[1] != nil {
+			arg1 = args[1].(v1.LeaseID)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 uint
+		if args[3] != nil {
+			arg3 = args[3].(uint)
+		}
+		var arg4 []byte
+		if args[4] != nil {
+			arg4 = args[4].([]byte)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+		)
+	})
+	return _c
+}
+
+func (_c *Client_AttestationQuote_Call) Return(bytes []byte, n int, err error) *Client_AttestationQuote_Call {
+	_c.Call.Return(bytes, n, err)
+	return _c
+}
+
+func (_c *Client_AttestationQuote_Call) RunAndReturn(run func(ctx context.Context, lID v1.LeaseID, service string, podIndex uint, requestBody []byte) ([]byte, int, error)) *Client_AttestationQuote_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ConnectHostnameToDeployment provides a mock function for the type Client
 func (_mock *Client) ConnectHostnameToDeployment(ctx context.Context, directive hostname.ConnectToDeploymentDirective) error {
 	ret := _mock.Called(ctx, directive)
@@ -461,6 +553,57 @@ func (_c *Client_Deployments_Call) Return(iDeployments []v1beta3.IDeployment, er
 }
 
 func (_c *Client_Deployments_Call) RunAndReturn(run func(context1 context.Context) ([]v1beta3.IDeployment, error)) *Client_Deployments_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DetectTEEPlatform provides a mock function for the type Client
+func (_mock *Client) DetectTEEPlatform(ctx context.Context) v1beta3.TEEPlatform {
+	ret := _mock.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DetectTEEPlatform")
+	}
+
+	var r0 v1beta3.TEEPlatform
+	if returnFunc, ok := ret.Get(0).(func(context.Context) v1beta3.TEEPlatform); ok {
+		r0 = returnFunc(ctx)
+	} else {
+		r0 = ret.Get(0).(v1beta3.TEEPlatform)
+	}
+	return r0
+}
+
+// Client_DetectTEEPlatform_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DetectTEEPlatform'
+type Client_DetectTEEPlatform_Call struct {
+	*mock.Call
+}
+
+// DetectTEEPlatform is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *Client_Expecter) DetectTEEPlatform(ctx interface{}) *Client_DetectTEEPlatform_Call {
+	return &Client_DetectTEEPlatform_Call{Call: _e.mock.On("DetectTEEPlatform", ctx)}
+}
+
+func (_c *Client_DetectTEEPlatform_Call) Run(run func(ctx context.Context)) *Client_DetectTEEPlatform_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *Client_DetectTEEPlatform_Call) Return(tEEPlatform v1beta3.TEEPlatform) *Client_DetectTEEPlatform_Call {
+	_c.Call.Return(tEEPlatform)
+	return _c
+}
+
+func (_c *Client_DetectTEEPlatform_Call) RunAndReturn(run func(ctx context.Context) v1beta3.TEEPlatform) *Client_DetectTEEPlatform_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1647,6 +1790,74 @@ func (_c *Client_RemoveHostnameFromDeployment_Call) RunAndReturn(run func(ctx co
 	return _c
 }
 
+// ScheduledPods provides a mock function for the type Client
+func (_mock *Client) ScheduledPods(context1 context.Context, leaseID v1.LeaseID) (map[string]uint32, error) {
+	ret := _mock.Called(context1, leaseID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ScheduledPods")
+	}
+
+	var r0 map[string]uint32
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID) (map[string]uint32, error)); ok {
+		return returnFunc(context1, leaseID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, v1.LeaseID) map[string]uint32); ok {
+		r0 = returnFunc(context1, leaseID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(map[string]uint32)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, v1.LeaseID) error); ok {
+		r1 = returnFunc(context1, leaseID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// Client_ScheduledPods_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ScheduledPods'
+type Client_ScheduledPods_Call struct {
+	*mock.Call
+}
+
+// ScheduledPods is a helper method to define mock.On call
+//   - context1 context.Context
+//   - leaseID v1.LeaseID
+func (_e *Client_Expecter) ScheduledPods(context1 interface{}, leaseID interface{}) *Client_ScheduledPods_Call {
+	return &Client_ScheduledPods_Call{Call: _e.mock.On("ScheduledPods", context1, leaseID)}
+}
+
+func (_c *Client_ScheduledPods_Call) Run(run func(context1 context.Context, leaseID v1.LeaseID)) *Client_ScheduledPods_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 v1.LeaseID
+		if args[1] != nil {
+			arg1 = args[1].(v1.LeaseID)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *Client_ScheduledPods_Call) Return(stringToUint32 map[string]uint32, err error) *Client_ScheduledPods_Call {
+	_c.Call.Return(stringToUint32, err)
+	return _c
+}
+
+func (_c *Client_ScheduledPods_Call) RunAndReturn(run func(context1 context.Context, leaseID v1.LeaseID) (map[string]uint32, error)) *Client_ScheduledPods_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ServiceStatus provides a mock function for the type Client
 func (_mock *Client) ServiceStatus(context1 context.Context, leaseID v1.LeaseID, s string) (*rest.ServiceStatus, error) {
 	ret := _mock.Called(context1, leaseID, s)
@@ -1776,23 +1987,4 @@ func (_c *Client_TeardownLease_Call) Return(err error) *Client_TeardownLease_Cal
 func (_c *Client_TeardownLease_Call) RunAndReturn(run func(context1 context.Context, leaseID v1.LeaseID) error) *Client_TeardownLease_Call {
 	_c.Call.Return(run)
 	return _c
-}
-
-// AttestationQuote provides a mock function for the type Client
-func (_m *Client) DetectTEEPlatform(_ context.Context) v1beta3.TEEPlatform {
-	return v1beta3.TEEPlatformNone
-}
-
-func (_m *Client) AttestationQuote(ctx context.Context, lID v1.LeaseID, service string, podIndex uint, requestBody []byte) ([]byte, int, error) {
-	ret := _m.Called(ctx, lID, service, podIndex, requestBody)
-
-	var r0 []byte
-	if val, ok := ret.Get(0).([]byte); ok {
-		r0 = val
-	}
-
-	r1 := ret.Get(1).(int)
-	r2 := ret.Error(2)
-
-	return r0, r1, r2
 }
