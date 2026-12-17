@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -34,6 +35,8 @@ type rancherStorage struct {
 }
 
 type rancherStorageClasses map[string]*rancherStorage
+
+var rancherWatchRetry = 5 * time.Second
 
 func NewRancher(ctx context.Context) (QuerierStorage, error) {
 	kcfg, err := fromctx.KubeConfigFromCtx(ctx)
@@ -118,11 +121,81 @@ func (c *rancher) run(startch chan<- struct{}) error {
 		}
 	}
 
+	watchPVs := func() error {
+		pvList, err := kc.CoreV1().PersistentVolumes().List(c.ctx, metav1.ListOptions{})
+		if err != nil {
+			return err
+		}
+
+		watcher, err := kc.CoreV1().PersistentVolumes().Watch(c.ctx, metav1.ListOptions{
+			ResourceVersion: pvList.ResourceVersion,
+		})
+		if err != nil {
+			return err
+		}
+
+		if pvWatcher != nil {
+			pvWatcher.Stop()
+		}
+
+		pvWatcher = watcher
+		pvEvents = watcher.ResultChan()
+
+		clear(pvMap)
+		for _, params := range scs {
+			params.allocated = resource.Quantity{}
+		}
+
+		for _, pv := range pvList.Items {
+			capacity, exists := pv.Spec.Capacity[corev1.ResourceStorage]
+			if !exists {
+				continue
+			}
+
+			params, exists := scs[pv.Spec.StorageClassName]
+			if !exists {
+				// counted now, the flags are set when the storage class shows up
+				params = &rancherStorage{}
+				scs[pv.Spec.StorageClassName] = params
+			}
+
+			params.allocated.Add(capacity)
+
+			pvMap[pv.Name] = pv
+		}
+
+		return nil
+	}
+
+	var pvRetry <-chan time.Time
+
+	rewatchPVs := func() {
+		pvEvents = nil
+		pvRetry = nil
+
+		if err := watchPVs(); err != nil {
+			log.Error("couldn't start watcher on persistent volumes", "err", err)
+			pvRetry = time.After(rancherWatchRetry)
+
+			return
+		}
+
+		tryScrape()
+	}
+
 	for {
 		select {
 		case <-c.ctx.Done():
 			return c.ctx.Err()
-		case evt := <-pvEvents:
+		case <-pvRetry:
+			rewatchPVs()
+		case evt, isopen := <-pvEvents:
+			if !isopen {
+				rewatchPVs()
+
+				continue
+			}
+
 			// nolint: gocritic
 			switch obj := evt.Object.(type) {
 			case *corev1.PersistentVolume:
@@ -215,36 +288,8 @@ func (c *rancher) run(startch chan<- struct{}) error {
 						}
 
 						scList, _ := kc.StorageV1().StorageClasses().List(c.ctx, metav1.ListOptions{})
-						if len(scList.Items) == len(scs) && pvWatcher == nil {
-							var err error
-							pvWatcher, err = kc.CoreV1().PersistentVolumes().Watch(c.ctx, metav1.ListOptions{})
-							if err != nil {
-								log.Error("couldn't start watcher on persistent volumes", "err", err)
-							}
-							pvEvents = pvWatcher.ResultChan()
-
-							pvList, err := kc.CoreV1().PersistentVolumes().List(c.ctx, metav1.ListOptions{})
-							if err != nil {
-								log.Error("couldn't list persistent volumes", "err", err)
-							}
-
-							for _, pv := range pvList.Items {
-								capacity, exists := pv.Spec.Capacity[corev1.ResourceStorage]
-								if !exists {
-									continue
-								}
-
-								params, exists := scs[pv.Spec.StorageClassName]
-								// pv can be created with non-existing storage class, so just skip it for now
-								// todo @troian may need to recount volume if storageclass is added later
-								if !exists {
-									continue
-								}
-
-								params.allocated.Add(capacity)
-
-								pvMap[pv.Name] = pv
-							}
+						if len(scList.Items) == len(scs) && pvWatcher == nil && pvRetry == nil {
+							rewatchPVs()
 						}
 
 					case watch.Deleted:

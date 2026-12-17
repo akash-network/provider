@@ -957,7 +957,14 @@ loop:
 			} else {
 				inventoryRequestsCounter.WithLabelValues("status", "error").Inc()
 			}
-		case inv := <-invch:
+		case inv, ok := <-invch:
+			if !ok {
+				is.log.Error("inventory stream closed")
+				invch = nil
+
+				continue
+			}
+
 			if inv == nil {
 				continue
 			}
