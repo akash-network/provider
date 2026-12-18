@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -197,6 +198,44 @@ func TestDiscoveryPublishesEmptyInventoryWhenConnectorIsReplaced(t *testing.T) {
 	svc = svc.DeepCopy()
 	svc.Spec.Ports[0].Port++
 	w.Modify(svc)
+
+	inv = waitForInventory(t, invch)
+	require.NotNil(t, inv)
+	require.Empty(t, inv.Metrics().Nodes)
+}
+
+func TestDiscoveryAppliesServiceListWhenWatchCannotRestart(t *testing.T) {
+	scaffold := makeInventoryScaffold(t)
+
+	w := watch.NewFake()
+
+	var fail atomic.Bool
+	scaffold.kc.PrependWatchReactor("services", func(ktesting.Action) (bool, watch.Interface, error) {
+		if fail.Load() {
+			return true, nil, errors.New("watch failed")
+		}
+
+		return true, w, nil
+	})
+
+	cl, err := NewClient(scaffold.ctx)
+	require.NoError(t, err)
+
+	svc, err := scaffold.kc.CoreV1().Services("akash-services").Get(scaffold.ctx, "operator-inventory", metav1.GetOptions{})
+	require.NoError(t, err)
+
+	invch := cl.ResultChan()
+
+	w.Add(svc)
+	scaffold.gInv.invch <- makeBaseCluster()
+
+	inv := waitForInventory(t, invch)
+	require.NotNil(t, inv)
+	require.Len(t, inv.Metrics().Nodes, 1)
+
+	fail.Store(true)
+	require.NoError(t, scaffold.kc.CoreV1().Services("akash-services").Delete(scaffold.ctx, svc.Name, metav1.DeleteOptions{}))
+	w.Stop()
 
 	inv = waitForInventory(t, invch)
 	require.NotNil(t, inv)

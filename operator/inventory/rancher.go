@@ -127,20 +127,6 @@ func (c *rancher) run(startch chan<- struct{}) error {
 			return err
 		}
 
-		watcher, err := kc.CoreV1().PersistentVolumes().Watch(c.ctx, metav1.ListOptions{
-			ResourceVersion: pvList.ResourceVersion,
-		})
-		if err != nil {
-			return err
-		}
-
-		if pvWatcher != nil {
-			pvWatcher.Stop()
-		}
-
-		pvWatcher = watcher
-		pvEvents = watcher.ResultChan()
-
 		clear(pvMap)
 		for _, params := range scs {
 			params.allocated = resource.Quantity{}
@@ -164,6 +150,20 @@ func (c *rancher) run(startch chan<- struct{}) error {
 			pvMap[pv.Name] = pv
 		}
 
+		watcher, err := kc.CoreV1().PersistentVolumes().Watch(c.ctx, metav1.ListOptions{
+			ResourceVersion: pvList.ResourceVersion,
+		})
+		if err != nil {
+			return err
+		}
+
+		if pvWatcher != nil {
+			pvWatcher.Stop()
+		}
+
+		pvWatcher = watcher
+		pvEvents = watcher.ResultChan()
+
 		return nil
 	}
 
@@ -176,8 +176,6 @@ func (c *rancher) run(startch chan<- struct{}) error {
 		if err := watchPVs(); err != nil {
 			log.Error("couldn't start watcher on persistent volumes", "err", err)
 			pvRetry = time.After(rancherWatchRetry)
-
-			return
 		}
 
 		tryScrape()
@@ -191,7 +189,8 @@ func (c *rancher) run(startch chan<- struct{}) error {
 			rewatchPVs()
 		case evt, isopen := <-pvEvents:
 			if !isopen {
-				rewatchPVs()
+				pvEvents = nil
+				pvRetry = time.After(time.Second)
 
 				continue
 			}

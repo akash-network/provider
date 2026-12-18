@@ -128,6 +128,7 @@ func (cl *client) discovery() error {
 	var svc *corev1.Service
 
 	const reconnect = 5 * time.Second
+	const rewatch = time.Second
 
 	reconnecttm := time.NewTimer(reconnect)
 	reconnecttm.Stop()
@@ -186,32 +187,48 @@ func (cl *client) discovery() error {
 		}
 	}
 
+	type svcWatch struct {
+		list    *corev1.ServiceList
+		watcher watch.Interface
+	}
+
 	var rewatchch <-chan time.Time
 
+	watchch := make(chan svcWatch, 1)
+
+	// off the loop, so a slow api server does not hold up inventory updates
 	restartWatch := func() {
-		watcher.Stop()
-		svcEvents = nil
-		rewatchch = time.After(reconnect)
-
-		list, lerr := kc.CoreV1().Services(namespace).List(cl.ctx, svcOpts)
-		if lerr != nil {
-			log.Error("couldn't list inventory service", "err", lerr)
-			return
-		}
-
-		opts := svcOpts
-		opts.ResourceVersion = list.ResourceVersion
-
-		w, werr := kc.CoreV1().Services(namespace).Watch(cl.ctx, opts)
-		if werr != nil {
-			log.Error("couldn't restart watcher on inventory service", "err", werr)
-			return
-		}
-
 		rewatchch = nil
-		watcher = w
-		svcEvents = w.ResultChan()
 
+		go func() {
+			var res svcWatch
+
+			defer func() {
+				watchch <- res
+			}()
+
+			list, lerr := kc.CoreV1().Services(namespace).List(cl.ctx, svcOpts)
+			if lerr != nil {
+				log.Error("couldn't list inventory service", "err", lerr)
+				return
+			}
+
+			res.list = list
+
+			opts := svcOpts
+			opts.ResourceVersion = list.ResourceVersion
+
+			w, werr := kc.CoreV1().Services(namespace).Watch(cl.ctx, opts)
+			if werr != nil {
+				log.Error("couldn't restart watcher on inventory service", "err", werr)
+				return
+			}
+
+			res.watcher = w
+		}()
+	}
+
+	reconcile := func(list *corev1.ServiceList) {
 		var curr *corev1.Service
 		for i := range list.Items {
 			if curr == nil || (svc != nil && list.Items[i].UID == svc.UID) {
@@ -233,6 +250,19 @@ func (cl *client) discovery() error {
 			return cl.ctx.Err()
 		case <-rewatchch:
 			restartWatch()
+		case res := <-watchch:
+			if res.list != nil {
+				reconcile(res.list)
+			}
+
+			if res.watcher == nil {
+				rewatchch = time.After(reconnect)
+
+				continue
+			}
+
+			watcher = res.watcher
+			svcEvents = watcher.ResultChan()
 		case <-ctrlexitch:
 			reconnecttm.Reset(reconnect)
 			// startConnector()
@@ -240,7 +270,9 @@ func (cl *client) discovery() error {
 			startConnector()
 		case evt, isopen := <-svcEvents:
 			if !isopen {
-				restartWatch()
+				watcher.Stop()
+				svcEvents = nil
+				rewatchch = time.After(rewatch)
 
 				continue
 			}
