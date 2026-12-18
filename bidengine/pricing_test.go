@@ -292,6 +292,38 @@ func Test_ScalePricingByCountOfResources(t *testing.T) {
 	decNearly(t, secondPrice.Amount, 2*int64(storageScale*storageQuantity)) // nolint: gosec
 }
 
+func Test_ScalePricingRAMVolumeAsMemory(t *testing.T) {
+	memoryScale := int64(5)
+	pricing, err := MakeScalePricing(decimal.Zero, decimal.NewFromInt(memoryScale), Storage{
+		sdl.StorageEphemeral: decimal.NewFromInt(1),
+	}, decimal.Zero, decimal.Zero)
+	require.NoError(t, err)
+
+	gspec := defaultGroupSpecCPUMem()
+	gspec.Resources[0].Memory.Quantity = rtypes.NewResourceValue(2 * unit.Mi)
+	gspec.Resources[0].Storage = rtypes.Volumes{
+		{
+			Name:     "shm",
+			Quantity: rtypes.NewResourceValue(8 * unit.Mi),
+			Attributes: attrtypes.Attributes{
+				{Key: sdl.StorageAttributePersistent, Value: "false"},
+				{Key: sdl.StorageAttributeClass, Value: sdl.StorageClassRAM},
+			},
+		},
+	}
+	gspec.Resources[0].Count = 3
+
+	req := Request{
+		Owner: testutil.AccAddress(t).String(),
+		GSpec: gspec,
+	}
+	price, err := pricing.CalculatePrice(context.Background(), req)
+	require.NoError(t, err)
+
+	// the RAM volume is memory: (2 + 8) MiB * 3 replicas * memoryScale
+	require.Equal(t, testutil.ACTDecCoin(t, 10*3*memoryScale), price)
+}
+
 func Test_ScalePricingForIPs(t *testing.T) {
 	ipPriceInt := int64(testutil.RandRangeInt(100, 1000))
 	ipPrice := decimal.NewFromInt(ipPriceInt)
