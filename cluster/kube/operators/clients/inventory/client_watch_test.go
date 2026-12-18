@@ -167,6 +167,15 @@ func TestDiscoveryPublishesEmptyInventoryWhenServiceIsDeleted(t *testing.T) {
 	require.NotNil(t, inv)
 	require.Len(t, inv.Metrics().Nodes, 1)
 
+	other := svc.DeepCopy()
+	other.UID = "other"
+	w.Delete(other)
+	scaffold.gInv.invch <- makeBaseCluster()
+
+	inv = waitForInventory(t, invch)
+	require.NotNil(t, inv)
+	require.Len(t, inv.Metrics().Nodes, 1)
+
 	w.Delete(svc)
 
 	inv = waitForInventory(t, invch)
@@ -204,14 +213,18 @@ func TestDiscoveryPublishesEmptyInventoryWhenConnectorIsReplaced(t *testing.T) {
 	require.Empty(t, inv.Metrics().Nodes)
 }
 
-func TestDiscoveryAppliesServiceListWhenWatchCannotRestart(t *testing.T) {
+func TestDiscoveryAppliesServiceListWhileWatchIsPending(t *testing.T) {
 	scaffold := makeInventoryScaffold(t)
 
 	w := watch.NewFake()
 
+	pending := make(chan struct{})
+	t.Cleanup(func() { close(pending) })
+
 	var fail atomic.Bool
 	scaffold.kc.PrependWatchReactor("services", func(ktesting.Action) (bool, watch.Interface, error) {
 		if fail.Load() {
+			<-pending
 			return true, nil, errors.New("watch failed")
 		}
 

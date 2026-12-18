@@ -194,7 +194,7 @@ func (cl *client) discovery() error {
 
 	var rewatchch <-chan time.Time
 
-	watchch := make(chan svcWatch, 1)
+	watchch := make(chan svcWatch, 2)
 
 	// off the loop, so a slow api server does not hold up inventory updates
 	restartWatch := func() {
@@ -213,7 +213,7 @@ func (cl *client) discovery() error {
 				return
 			}
 
-			res.list = list
+			watchch <- svcWatch{list: list}
 
 			opts := svcOpts
 			opts.ResourceVersion = list.ResourceVersion
@@ -253,6 +253,8 @@ func (cl *client) discovery() error {
 		case res := <-watchch:
 			if res.list != nil {
 				reconcile(res.list)
+
+				continue
 			}
 
 			if res.watcher == nil {
@@ -283,7 +285,9 @@ func (cl *client) discovery() error {
 				case watch.Added, watch.Modified:
 					setService(obj)
 				case watch.Deleted:
-					dropService()
+					if svc != nil && svc.UID == obj.UID {
+						dropService()
+					}
 				}
 			}
 		case state := <-invch:
