@@ -207,7 +207,9 @@ func (cl *client) discovery() error {
 				watchch <- res
 			}()
 
-			list, lerr := kc.CoreV1().Services(namespace).List(cl.ctx, svcOpts)
+			lctx, lcancel := context.WithTimeout(cl.ctx, 30*time.Second)
+			list, lerr := kc.CoreV1().Services(namespace).List(lctx, svcOpts)
+			lcancel()
 			if lerr != nil {
 				log.Error("couldn't list inventory service", "err", lerr)
 				return
