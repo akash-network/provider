@@ -261,8 +261,23 @@ func (m *manager) maybeRereadData(ctx context.Context) <-chan runner.Result {
 
 func (m *manager) fetchData(ctx context.Context) <-chan runner.Result {
 	return runner.Do(func() runner.Result {
-		// TODO: retry
-		return runner.NewResult(m.doFetchData(ctx))
+		var (
+			result manifestManagerFetchDataResult
+			err    error
+		)
+		for attempt := uint(0); ; attempt++ {
+			result, err = m.doFetchData(ctx)
+			if err == nil || attempt >= m.config.RPCQueryMaxRetries {
+				return runner.NewResult(result, err)
+			}
+			m.log.Warn("fetching deployment data failed, retrying",
+				"attempt", attempt+1, "err", err)
+			select {
+			case <-ctx.Done():
+				return runner.NewResult(manifestManagerFetchDataResult{}, ctx.Err())
+			case <-time.After(m.config.RPCQueryRetryPeriod):
+			}
+		}
 	})
 }
 

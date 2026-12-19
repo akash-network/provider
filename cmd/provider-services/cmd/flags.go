@@ -230,6 +230,16 @@ func addRunFlags(cmd *cobra.Command) error {
 		return err
 	}
 
+	cmd.Flags().Uint(FlagRPCQueryMaxRetries, 3, "number of times a failed RPC query is retried before its error is returned. 0 disables retries")
+	if err := viper.BindPFlag(FlagRPCQueryMaxRetries, cmd.Flags().Lookup(FlagRPCQueryMaxRetries)); err != nil {
+		return err
+	}
+
+	cmd.Flags().Duration(FlagRPCQueryRetryPeriod, time.Second, "wait between retries of failed RPC queries")
+	if err := viper.BindPFlag(FlagRPCQueryRetryPeriod, cmd.Flags().Lookup(FlagRPCQueryRetryPeriod)); err != nil {
+		return err
+	}
+
 	cmd.Flags().Duration(FlagCachedResultMaxAge, 5*time.Second, "max. cache age for results from the RPC node")
 	if err := viper.BindPFlag(FlagCachedResultMaxAge, cmd.Flags().Lookup(FlagCachedResultMaxAge)); err != nil {
 		return err
