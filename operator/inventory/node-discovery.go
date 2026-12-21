@@ -296,7 +296,10 @@ func (dp *nodeDiscovery) apiConnector() error {
 			return err
 		}
 
-		if !kerrors.IsAlreadyExists(err) {
+		if kerrors.IsAlreadyExists(err) {
+			// left behind by a run that could not delete it, it would block the create forever
+			_ = kc.CoreV1().Pods(dp.namespace).Delete(ctx, req.Name, metav1.DeleteOptions{})
+		} else {
 			log.Error(fmt.Sprintf("unable to start discovery pod on node \"%s\"", dp.name), "err", err)
 		}
 

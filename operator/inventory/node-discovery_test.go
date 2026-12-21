@@ -1,17 +1,22 @@
 package inventory
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	kfake "k8s.io/client-go/kubernetes/fake"
 	v1 "pkg.akt.dev/go/inventory/v1"
 
 	"github.com/akash-network/provider/cluster/kube/builder"
+	"github.com/akash-network/provider/tools/fromctx"
 	"github.com/akash-network/provider/tools/logging/logtest"
 )
 
@@ -213,4 +218,41 @@ func TestIsPodAllocatedSkipsFinishedPods(t *testing.T) {
 	}
 
 	require.False(t, isPodAllocated(corev1.PodStatus{Phase: corev1.PodPending}))
+}
+
+func TestDiscoveryPodReplacesLeftoverPod(t *testing.T) {
+	const (
+		namespace = "akash-services"
+		podName   = "operator-inventory-hardware-discovery-node1"
+	)
+
+	kc := kfake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: namespace, UID: "leftover"},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = context.WithValue(ctx, fromctx.CtxKeyKubeClientSet, kubernetes.Interface(kc))
+
+	dp := &nodeDiscovery{
+		ctx:       ctx,
+		sig:       make(chan string, 1),
+		name:      "node1",
+		namespace: namespace,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = dp.apiConnector()
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	require.Eventually(t, func() bool {
+		pod, err := kc.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
+		return err == nil && pod.UID != "leftover"
+	}, 5*time.Second, 50*time.Millisecond)
 }
