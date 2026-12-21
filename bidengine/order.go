@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/boz/go-lifecycle"
@@ -561,8 +562,13 @@ loop:
 }
 
 func (o *order) shouldBid(group *dtypes.Group) (bool, error) {
+	attr, err := o.pass.GetAttributes()
+	if err != nil {
+		return false, err
+	}
+
 	// does provider have required attributes?
-	if !group.GroupSpec.MatchAttributes(o.session.Provider().Attributes) {
+	if !group.GroupSpec.MatchAttributes(attr) {
 		o.log.Debug("unable to fulfill: incompatible provider attributes")
 		return false, nil
 	}
@@ -571,11 +577,6 @@ func (o *order) shouldBid(group *dtypes.Group) (bool, error) {
 	if !o.cfg.Attributes.SubsetOf(group.GroupSpec.Requirements.Attributes) {
 		o.log.Debug("unable to fulfill: incompatible order attributes")
 		return false, nil
-	}
-
-	attr, err := o.pass.GetAttributes()
-	if err != nil {
-		return false, err
 	}
 
 	// does provider have required capabilities?
@@ -590,19 +591,17 @@ func (o *order) shouldBid(group *dtypes.Group) (bool, error) {
 			return false, nil
 		}
 	}
-	signatureRequirements := group.GroupSpec.Requirements.SignedBy
-	if signatureRequirements.Size() != 0 {
+	signedBy := group.GroupSpec.Requirements.SignedBy
+	auditors := slices.Concat(signedBy.AllOf, signedBy.AnyOf)
+	if len(auditors) != 0 {
 		// Check that the signature requirements are met for each attribute
 		var provAttr atypes.AuditedProviders
 		ownAttrs := atypes.AuditedProvider{
 			Owner:      o.session.Provider().Owner,
 			Auditor:    "",
-			Attributes: o.session.Provider().Attributes,
+			Attributes: attr,
 		}
 		provAttr = append(provAttr, ownAttrs)
-		auditors := make([]string, 0)
-		auditors = append(auditors, group.GroupSpec.Requirements.SignedBy.AllOf...)
-		auditors = append(auditors, group.GroupSpec.Requirements.SignedBy.AnyOf...)
 
 		gotten := make(map[string]struct{})
 		for _, auditor := range auditors {
