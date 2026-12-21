@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -94,23 +95,30 @@ func (cl *client) discovery() error {
 	}()
 
 	kc := fromctx.MustKubeClientFromCtx(cl.ctx)
+	log := ctxlog.LogcFromCtx(cl.ctx).With("module", "operator-inventory-client")
 
-	watcher, err := kc.CoreV1().Services("akash-services").Watch(cl.ctx, metav1.ListOptions{
+	const namespace = "akash-services"
+
+	svcOpts := metav1.ListOptions{
 		LabelSelector: "app.kubernetes.io/name=inventory" +
 			",app.kubernetes.io/instance=inventory-service" +
 			",app.kubernetes.io/component=operator" +
 			",app.kubernetes.io/part-of=provider",
-	})
+	}
+
+	watcher, err := kc.CoreV1().Services(namespace).Watch(cl.ctx, svcOpts)
 	if err != nil {
 		return err
 	}
 
-	defer watcher.Stop()
+	defer func() {
+		watcher.Stop()
+	}()
 
 	svcEvents := watcher.ResultChan()
 	inv := inventoryV1.Cluster{}
 
-	invch := make(chan inventoryState, 1)
+	var invch chan inventoryState
 
 	var ctrlexitch <-chan struct{}
 	var subs []chan<- inventoryV1.Cluster
@@ -120,9 +128,16 @@ func (cl *client) discovery() error {
 	var svc *corev1.Service
 
 	const reconnect = 5 * time.Second
+	const rewatch = time.Second
 
 	reconnecttm := time.NewTimer(reconnect)
 	reconnecttm.Stop()
+
+	publish := func() {
+		for _, ch := range subs {
+			ch <- *inv.Dup()
+		}
+	}
 
 	startConnector := func() {
 		if svc == nil {
@@ -130,6 +145,7 @@ func (cl *client) discovery() error {
 		}
 
 		icancel()
+		reconnecttm.Stop()
 
 		select {
 		case <-ctrlexitch:
@@ -138,9 +154,12 @@ func (cl *client) discovery() error {
 
 		ctrlexitch = nil
 
-		select {
-		case <-invch:
-		default:
+		// a channel per connector, so nothing a replaced one sends is read
+		invch = make(chan inventoryState, 1)
+
+		if isConnected {
+			inv = inventoryV1.Cluster{}
+			publish()
 		}
 
 		isConnected = false
@@ -151,29 +170,126 @@ func (cl *client) discovery() error {
 		}
 	}
 
+	dropService := func() {
+		svc = nil
+		icancel()
+		invch = nil
+		ctrlexitch = nil
+		reconnecttm.Stop()
+		inv = inventoryV1.Cluster{}
+		publish()
+	}
+
+	setService := func(curr *corev1.Service) {
+		if svc == nil || svc.UID != curr.UID || !reflect.DeepEqual(svc.Spec.Ports, curr.Spec.Ports) {
+			svc = curr
+			startConnector()
+		}
+	}
+
+	type svcWatch struct {
+		list    *corev1.ServiceList
+		watcher watch.Interface
+	}
+
+	var rewatchch <-chan time.Time
+
+	watchch := make(chan svcWatch, 2)
+
+	// off the loop, so a slow api server does not hold up inventory updates
+	restartWatch := func() {
+		rewatchch = nil
+
+		go func() {
+			var res svcWatch
+
+			defer func() {
+				watchch <- res
+			}()
+
+			lctx, lcancel := context.WithTimeout(cl.ctx, 30*time.Second)
+			list, lerr := kc.CoreV1().Services(namespace).List(lctx, svcOpts)
+			lcancel()
+			if lerr != nil {
+				log.Error("couldn't list inventory service", "err", lerr)
+				return
+			}
+
+			watchch <- svcWatch{list: list}
+
+			opts := svcOpts
+			opts.ResourceVersion = list.ResourceVersion
+
+			w, werr := kc.CoreV1().Services(namespace).Watch(cl.ctx, opts)
+			if werr != nil {
+				log.Error("couldn't restart watcher on inventory service", "err", werr)
+				return
+			}
+
+			res.watcher = w
+		}()
+	}
+
+	reconcile := func(list *corev1.ServiceList) {
+		var curr *corev1.Service
+		for i := range list.Items {
+			if curr == nil || (svc != nil && list.Items[i].UID == svc.UID) {
+				curr = &list.Items[i]
+			}
+		}
+
+		switch {
+		case curr != nil:
+			setService(curr)
+		case svc != nil:
+			dropService()
+		}
+	}
+
 	for {
 		select {
 		case <-cl.ctx.Done():
 			return cl.ctx.Err()
+		case <-rewatchch:
+			restartWatch()
+		case res := <-watchch:
+			if res.list != nil {
+				reconcile(res.list)
+
+				continue
+			}
+
+			if res.watcher == nil {
+				rewatchch = time.After(reconnect)
+
+				continue
+			}
+
+			watcher = res.watcher
+			svcEvents = watcher.ResultChan()
 		case <-ctrlexitch:
 			reconnecttm.Reset(reconnect)
 			// startConnector()
 		case <-reconnecttm.C:
 			startConnector()
-		case evt := <-svcEvents:
+		case evt, isopen := <-svcEvents:
+			if !isopen {
+				watcher.Stop()
+				svcEvents = nil
+				rewatchch = time.After(rewatch)
+
+				continue
+			}
+
 			switch obj := evt.Object.(type) {
 			case *corev1.Service:
 				switch evt.Type {
-				case watch.Added:
-					svc = obj
-					startConnector()
+				case watch.Added, watch.Modified:
+					setService(obj)
 				case watch.Deleted:
-					svc = nil
-					icancel()
-					if !reconnecttm.Stop() {
-						<-reconnecttm.C
+					if svc != nil && svc.UID == obj.UID {
+						dropService()
 					}
-					inv = inventoryV1.Cluster{}
 				}
 			}
 		case state := <-invch:
@@ -188,9 +304,7 @@ func (cl *client) discovery() error {
 				inv = inventoryV1.Cluster{}
 			}
 
-			for _, ch := range subs {
-				ch <- *inv.Dup()
-			}
+			publish()
 		case reqch := <-cl.subch:
 			ch := make(chan inventoryV1.Cluster, 1)
 
