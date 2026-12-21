@@ -433,7 +433,7 @@ func TestProvAttrClearsCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, attrs, 1)
 
-	err = scaffold.bus.Publish(atypes.EventTrustedAuditorCreated{
+	err = scaffold.bus.Publish(&atypes.EventTrustedAuditorCreated{
 		Owner:   scaffold.providerAddr.String(),
 		Auditor: scaffold.auditorAddr.String(),
 	})
@@ -444,7 +444,7 @@ func TestProvAttrClearsCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, attrs, 1)
 
-	err = scaffold.bus.Publish(atypes.EventTrustedAuditorDeleted{
+	err = scaffold.bus.Publish(&atypes.EventTrustedAuditorDeleted{
 		Owner:   scaffold.providerAddr.String(),
 		Auditor: scaffold.auditorAddr.String(),
 	})

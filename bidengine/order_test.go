@@ -18,6 +18,7 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 
 	clientmocks "pkg.akt.dev/go/mocks/node/client"
+	auditmocks "pkg.akt.dev/go/mocks/node/client/audit"
 	deploymentmocks "pkg.akt.dev/go/mocks/node/client/deployment"
 	marketmocks "pkg.akt.dev/go/mocks/node/client/market"
 	providermocks "pkg.akt.dev/go/mocks/node/client/provider"
@@ -919,6 +920,54 @@ func Test_BidOrderPricingFailureLogsUnderlyingError(t *testing.T) {
 		require.ErrorIs(t, err, errBidPricingAlwaysFails)
 	}
 	require.True(t, found, "pricing failure was not logged")
+}
+
+func TestShouldBidUsesCurrentProviderAttributes(t *testing.T) {
+	scaffold := setupProviderAttributesTestScaffold(t, time.Hour, func(s *providerAttributesTestScaffold) *clientmocks.QueryClient {
+		s.provider.Attributes = providerRegion("old")
+		client := &clientmocks.QueryClient{}
+		providers := &providermocks.QueryClient{}
+		client.On("Provider").Return(providers, nil)
+		response := &ptypes.QueryProviderResponse{}
+		response.Provider.Attributes = providerRegion("new")
+		providers.On("Provider", mock.Anything, mock.Anything).Return(response, nil).Once()
+		auditors := &auditmocks.QueryClient{}
+		client.On("Audit").Return(auditors, nil)
+		auditors.On("ProviderAuditorAttributes", mock.Anything, mock.Anything).Return(&audittypes.QueryProvidersResponse{
+			Providers: audittypes.AuditedProviders{
+				{
+					Owner:      s.provider.Owner,
+					Auditor:    s.auditorAddr.String(),
+					Attributes: providerRegion("new"),
+				},
+			},
+		}, nil).Once()
+		return client
+	})
+	defer scaffold.stop(t)
+
+	o := &order{
+		session: scaffold.s,
+		log:     scaffold.s.Log(),
+		pass:    scaffold.service,
+		cfg:     Config{MaxGroupVolumes: constants.DefaultMaxGroupVolumes},
+	}
+	group := dvbeta.Group{GroupSpec: testutil.GroupSpec(t)}
+	group.GroupSpec.Requirements.Attributes = providerRegion("new")
+	bid, err := o.shouldBid(&group)
+	require.NoError(t, err)
+	require.True(t, bid)
+
+	group.GroupSpec.Requirements.SignedBy.AllOf = []string{scaffold.auditorAddr.String()}
+	bid, err = o.shouldBid(&group)
+	require.NoError(t, err)
+	require.True(t, bid)
+
+	group.GroupSpec.Requirements.SignedBy.AllOf = nil
+	group.GroupSpec.Requirements.Attributes = providerRegion("old")
+	bid, err = o.shouldBid(&group)
+	require.NoError(t, err)
+	require.False(t, bid)
 }
 
 func Test_ShouldntBidIfOrderAttrsDontMatch(t *testing.T) {

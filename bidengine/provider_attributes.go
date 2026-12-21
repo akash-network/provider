@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	attrFetchRetryPeriod = 5 * time.Second
+	attrFetchRetryPeriod = time.Second
 	attrReqTimeout       = 5 * time.Second
 )
 
@@ -29,9 +29,9 @@ var (
 	invalidProviderPattern = regexp.MustCompile("^.*invalid provider: address not found.*$")
 )
 
-type attrRequest struct {
-	successCh chan<- atrtypes.Attributes
-	errCh     chan<- error
+type pendingAuditorQuery struct {
+	requests    []auditedAttrRequest
+	invalidated bool
 }
 
 type auditedAttrRequest struct {
@@ -59,30 +59,17 @@ type ProviderAttrSignatureService interface {
 type providerAttrSignatureService struct {
 	providerAddr string
 	lc           lifecycle.Lifecycle
-	requests     chan auditedAttrRequest
+	session      session.Session
+	sub          pubsub.Subscriber
+	wg           sync.WaitGroup
 
-	reqAttr         chan attrRequest
-	currAttr        chan atrtypes.Attributes
-	fetchAttr       chan struct{}
-	pushAttr        chan struct{}
-	fetchInProgress chan struct{}
-	newAttr         chan atrtypes.Attributes
-	errFetchAttr    chan error
+	currAttr       chan atrtypes.Attributes
+	requests       chan auditedAttrRequest
+	auditorResults chan auditedAttrResult
 
-	session session.Session
-	fetchCh chan auditedAttrResult
-
-	data       map[string]providerAttrEntry
-	inProgress map[string]struct{}
-	pending    map[string][]auditedAttrRequest
-
-	wg sync.WaitGroup
-
-	sub pubsub.Subscriber
-
-	ttl time.Duration
-
-	attr atrtypes.Attributes
+	data    map[string]providerAttrEntry
+	pending map[string]*pendingAuditorQuery
+	ttl     time.Duration
 }
 
 func newProviderAttrSignatureService(s session.Session, bus pubsub.Bus) (*providerAttrSignatureService, error) {
@@ -95,25 +82,16 @@ func newProviderAttrSignatureServiceInternal(s session.Session, bus pubsub.Bus, 
 		return nil, err
 	}
 	retval := &providerAttrSignatureService{
-		providerAddr: s.Provider().Owner,
-		lc:           lifecycle.New(),
-		session:      s,
-		requests:     make(chan auditedAttrRequest),
-		fetchCh:      make(chan auditedAttrResult),
-		data:         make(map[string]providerAttrEntry),
-		pending:      make(map[string][]auditedAttrRequest),
-		inProgress:   make(map[string]struct{}),
-
-		reqAttr:         make(chan attrRequest, 1),
-		currAttr:        make(chan atrtypes.Attributes, 1),
-		fetchAttr:       make(chan struct{}, 1),
-		pushAttr:        make(chan struct{}, 1),
-		fetchInProgress: make(chan struct{}, 1),
-		newAttr:         make(chan atrtypes.Attributes),
-		errFetchAttr:    make(chan error, 1),
-
-		sub: subscriber,
-		ttl: ttl,
+		providerAddr:   s.Provider().Owner,
+		lc:             lifecycle.New(),
+		session:        s,
+		requests:       make(chan auditedAttrRequest),
+		auditorResults: make(chan auditedAttrResult),
+		data:           make(map[string]providerAttrEntry),
+		pending:        make(map[string]*pendingAuditorQuery),
+		currAttr:       make(chan atrtypes.Attributes),
+		sub:            subscriber,
+		ttl:            ttl,
 	}
 
 	go retval.run()
@@ -127,46 +105,62 @@ func (pass *providerAttrSignatureService) run() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	pass.fetchAttributes()
+	var (
+		attrs     atrtypes.Attributes
+		sendAttrs chan<- atrtypes.Attributes
+		fetch     <-chan *ptypes.QueryProviderResponse
+		retry     <-chan time.Time
+	)
+	refresh := true
 
 loop:
 	for {
+		if refresh && fetch == nil {
+			fetch = pass.fetchAttributes(ctx)
+			refresh = false
+			retry = nil
+			// Only serve a snapshot once the latest update has been applied.
+			sendAttrs = nil
+		}
+
 		select {
 		case ev := <-pass.sub.Events():
-			pass.handleEvent(ev)
+			switch ev := ev.(type) {
+			case *atypes.EventTrustedAuditorCreated:
+				if ev.Owner == pass.providerAddr {
+					pass.purgeAuditor(ev.Auditor)
+				}
+			case *atypes.EventTrustedAuditorDeleted:
+				if ev.Owner == pass.providerAddr {
+					pass.purgeAuditor(ev.Auditor)
+				}
+			case *ptypes.EventProviderUpdated:
+				if ev.Owner == pass.providerAddr {
+					refresh = true
+				}
+			}
 		case <-pass.lc.ShutdownRequest():
 			pass.lc.ShutdownInitiated(nil)
 			break loop
 		case request := <-pass.requests:
-			start := pass.addRequest(request)
-			if start {
-				pass.maybeStart(ctx, request.auditor)
+			pass.addRequest(ctx, request)
+		case result := <-pass.auditorResults:
+			pass.completeAuditorQuery(ctx, result)
+		case sendAttrs <- attrs:
+		case result := <-fetch:
+			fetch = nil
+			if refresh {
+				// A newer update arrived while this query was running.
+				continue
 			}
-		case result := <-pass.fetchCh:
-			if result.err != nil {
-				pass.failAllPending(result.auditor, result.err)
-			} else {
-				pass.completeAllPending(result.auditor, result.providerAttr)
+			if result == nil {
+				retry = time.After(attrFetchRetryPeriod)
+				continue
 			}
-			delete(pass.pending, result.auditor)
-		case <-pass.fetchAttr:
-			pass.tryFetchAttributes(ctx)
-		case req := <-pass.reqAttr:
-			pass.processAttrReq(ctx, req)
-		case <-pass.pushAttr:
-			select {
-			case pass.currAttr <- pass.attr:
-			default:
-			}
-		case attr := <-pass.newAttr:
-			// todo fetch current cluster storage inventory
-			pass.attr = attr
-			pass.pushCurrAttributes()
-		case <-pass.errFetchAttr:
-			// if attributes fetch fails give it retry within reasonable timeout
-			time.AfterFunc(attrFetchRetryPeriod, func() {
-				pass.fetchAttributes()
-			})
+			attrs = result.Provider.Attributes
+			sendAttrs = pass.currAttr
+		case <-retry:
+			refresh = true
 		}
 	}
 
@@ -176,63 +170,35 @@ loop:
 
 func (pass *providerAttrSignatureService) purgeAuditor(auditor string) {
 	delete(pass.data, auditor)
+	if query := pass.pending[auditor]; query != nil {
+		query.invalidated = true
+	}
 }
 
-func (pass *providerAttrSignatureService) fetchAttributes() {
-	select {
-	case pass.fetchAttr <- struct{}{}:
-	default:
+func (pass *providerAttrSignatureService) completeAuditorQuery(ctx context.Context, result auditedAttrResult) {
+	query := pass.pending[result.auditor]
+	if query.invalidated {
+		// Keep all waiters and discard both stale signatures and stale errors.
+		query.invalidated = false
+		pass.startAuditorQuery(ctx, result.auditor)
 		return
 	}
-}
+	delete(pass.pending, result.auditor)
 
-func (pass *providerAttrSignatureService) pushCurrAttributes() {
-	select {
-	case pass.pushAttr <- struct{}{}:
-	default:
-	}
-}
-
-func (pass *providerAttrSignatureService) handleEvent(ev pubsub.Event) {
-	switch ev := ev.(type) {
-	case atypes.EventTrustedAuditorCreated:
-		if ev.Owner == pass.providerAddr {
-			pass.purgeAuditor(ev.Auditor)
+	if result.err != nil {
+		for _, req := range query.requests {
+			req.errCh <- result.err
 		}
-	case atypes.EventTrustedAuditorDeleted:
-		if ev.Owner == pass.providerAddr {
-			pass.purgeAuditor(ev.Auditor)
-		}
-	case ptypes.EventProviderUpdated:
-		if ev.Owner == pass.providerAddr {
-			pass.fetchAttributes()
-		}
-	default:
-		// Ignore the event, we don't need it
+		return
 	}
-}
 
-func (pass *providerAttrSignatureService) failAllPending(auditor string, err error) {
-	pendingForAuditor := pass.pending[auditor]
-	for _, req := range pendingForAuditor {
-		req.errCh <- err
-	}
-	delete(pass.pending, auditor)
-}
-
-func (pass *providerAttrSignatureService) completeAllPending(auditor string, result atypes.AuditedProviders) {
-	pendingForAuditor := pass.pending[auditor]
-	delete(pass.pending, auditor)
-
-	// Store in cache for later usage
-	pass.data[auditor] = providerAttrEntry{
-		providerAttr: result,
+	pass.data[result.auditor] = providerAttrEntry{
+		providerAttr: result.providerAttr,
 		at:           time.Now(),
 	}
 
-	// Fill all requests
-	for _, req := range pendingForAuditor {
-		req.successCh <- result
+	for _, req := range query.requests {
+		req.successCh <- result.providerAttr
 	}
 
 	pass.trimCache()
@@ -293,25 +259,17 @@ func (pass *providerAttrSignatureService) trimCache() {
 	}
 }
 
-func (pass *providerAttrSignatureService) maybeStart(ctx context.Context, auditor string) {
-	// Check that request exists
-	if pendingForAuditor := pass.pending[auditor]; len(pendingForAuditor) == 0 {
-		return
-	}
-	// Check that request is not in flight
-	_, exists := pass.inProgress[auditor]
-	if exists {
-		return
-	}
-
-	pass.wg.Add(1)
-	go func() {
-		defer pass.wg.Done()
-		pass.fetchCh <- pass.fetch(ctx, auditor)
-	}()
+func (pass *providerAttrSignatureService) startAuditorQuery(ctx context.Context, auditor string) {
+	pass.wg.Go(func() {
+		result := pass.fetchAuditor(ctx, auditor)
+		select {
+		case pass.auditorResults <- result:
+		case <-ctx.Done():
+		}
+	})
 }
 
-func (pass *providerAttrSignatureService) fetch(ctx context.Context, auditor string) auditedAttrResult {
+func (pass *providerAttrSignatureService) fetchAuditor(ctx context.Context, auditor string) auditedAttrResult {
 	req := &atypes.QueryProviderAuditorRequest{
 		Owner:   pass.providerAddr,
 		Auditor: auditor,
@@ -336,7 +294,7 @@ func (pass *providerAttrSignatureService) fetch(ctx context.Context, auditor str
 	}
 }
 
-func (pass *providerAttrSignatureService) addRequest(request auditedAttrRequest) bool {
+func (pass *providerAttrSignatureService) addRequest(ctx context.Context, request auditedAttrRequest) {
 	entry, present := pass.data[request.auditor]
 
 	if present { // Cached value is present
@@ -344,15 +302,17 @@ func (pass *providerAttrSignatureService) addRequest(request auditedAttrRequest)
 		if elapsed < pass.ttl {
 			request.successCh <- entry.providerAttr
 			pass.session.Log().Debug("reused auditor attributes", "auditor", request.auditor, "elapsed", elapsed)
-			return false
+			return
 		}
 	}
 
-	pendingList := pass.pending[request.auditor]
-	pendingList = append(pendingList, request)
-	pass.pending[request.auditor] = pendingList
-
-	return true
+	query := pass.pending[request.auditor]
+	if query == nil {
+		query = &pendingAuditorQuery{}
+		pass.pending[request.auditor] = query
+		pass.startAuditorQuery(ctx, request.auditor)
+	}
+	query.requests = append(query.requests, request)
 }
 
 func (pass *providerAttrSignatureService) GetAuditorAttributeSignatures(auditor string) (atypes.AuditedProviders, error) {
@@ -381,73 +341,28 @@ func (pass *providerAttrSignatureService) GetAuditorAttributeSignatures(auditor 
 }
 
 func (pass *providerAttrSignatureService) GetAttributes() (atrtypes.Attributes, error) {
-	successCh := make(chan atrtypes.Attributes, 1)
-	errCh := make(chan error, 1)
-
-	req := attrRequest{
-		successCh: successCh,
-		errCh:     errCh,
-	}
-
-	select {
-	case pass.reqAttr <- req:
-	case <-pass.lc.ShuttingDown():
-		return nil, errShuttingDown
-	}
-
 	select {
 	case <-pass.lc.ShuttingDown():
 		return nil, errShuttingDown
-	case err := <-errCh:
-		return nil, err
-	case result := <-successCh:
-		return result, nil
+	case <-time.After(attrReqTimeout):
+		return nil, context.DeadlineExceeded
+	case attrs := <-pass.currAttr:
+		return attrs, nil
 	}
 }
 
-func (pass *providerAttrSignatureService) tryFetchAttributes(ctx context.Context) {
-	select {
-	case pass.fetchInProgress <- struct{}{}:
-		go func() {
-			var err error
-			defer func() {
-				<-pass.fetchInProgress
-				if err != nil {
-					pass.errFetchAttr <- err
-				}
-			}()
-
-			var result *ptypes.QueryProviderResponse
-
-			req := &ptypes.QueryProviderRequest{
-				Owner: pass.providerAddr,
-			}
-
-			result, err = pass.session.Client().Query().Provider().Provider(ctx, req)
-			if err != nil {
-				pass.session.Log().Error("fetching provider attributes", "provider", req.Owner)
-				return
-			}
-			pass.session.Log().Info("fetched provider attributes", "provider", req.Owner)
-
-			pass.newAttr <- result.Provider.Attributes
-		}()
-	default:
-		return
-	}
-}
-
-func (pass *providerAttrSignatureService) processAttrReq(ctx context.Context, req attrRequest) {
-	go func() {
-		ctx, cancel := context.WithTimeout(ctx, attrReqTimeout)
-		defer cancel()
-
-		select {
-		case <-ctx.Done():
-			req.errCh <- ctx.Err()
-		case attr := <-pass.currAttr:
-			req.successCh <- attr
-			pass.pushCurrAttributes()
+func (pass *providerAttrSignatureService) fetchAttributes(ctx context.Context) <-chan *ptypes.QueryProviderResponse {
+	ch := make(chan *ptypes.QueryProviderResponse, 1)
+	pass.wg.Go(func() {
+		req := &ptypes.QueryProviderRequest{Owner: pass.providerAddr}
+		result, err := pass.session.Client().Query().Provider().Provider(ctx, req)
+		if err != nil {
+			pass.session.Log().Error("fetching provider attributes", "provider", req.Owner, "err", err)
+			ch <- nil
+			return
 		}
-	}()
+		pass.session.Log().Info("fetched provider attributes", "provider", req.Owner)
+		ch <- result
+	})
+	return ch
 }
