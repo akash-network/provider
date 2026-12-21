@@ -79,7 +79,7 @@ func TestProviderUpdateDuringFetch(t *testing.T) {
 			updated.Provider.Attributes = providerRegion("new")
 			providers.On("Provider", mock.Anything, req).WaitUntil(release).Return(old, nil).Once()
 			providers.On("Provider", mock.Anything, req).Return(nil, errForTest).Once()
-			providers.On("Provider", mock.Anything, req).Return(updated, nil).Once()
+			providers.On("Provider", mock.Anything, req).After(100*time.Millisecond).Return(updated, nil).Once()
 			return client
 		})
 		defer scaffold.stop(t)
@@ -94,8 +94,7 @@ func TestProviderUpdateDuringFetch(t *testing.T) {
 		synctest.Wait()
 		providers.AssertNumberOfCalls(t, "Provider", 2)
 
-		// Start a read while the retry is pending. It must wait for fresh data.
-		time.Sleep(attrFetchRetryPeriod / 2)
+		// A bid checked immediately after the failure must have time for the retry RPC.
 		attrs, err := scaffold.service.GetAttributes()
 		require.NoError(t, err)
 		require.Equal(t, providerRegion("new"), attrs)

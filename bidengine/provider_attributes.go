@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	attrFetchRetryPeriod = 5 * time.Second
+	attrFetchRetryPeriod = time.Second
 	attrReqTimeout       = 5 * time.Second
 )
 
