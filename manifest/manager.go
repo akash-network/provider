@@ -303,6 +303,12 @@ func (m *manager) fetchData(ctx context.Context) <-chan runner.Result {
 			case <-fetchctx.Done():
 				return runner.NewResult(manifestManagerFetchDataResult{}, fetchctx.Err())
 			case <-time.After(m.config.RPCQueryRetryPeriod):
+				// the timer and the deadline can fire together, and the select may
+				// pick the timer; the next attempt must not start on an expired
+				// context
+				if fetchctx.Err() != nil {
+					return runner.NewResult(manifestManagerFetchDataResult{}, fetchctx.Err())
+				}
 			}
 		}
 	})
