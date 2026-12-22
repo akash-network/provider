@@ -1042,12 +1042,16 @@ func TestInventory_UnreservePendingReturnsCapacity(t *testing.T) {
 	require.NoError(t, reserve(1))
 	require.ErrorIs(t, reserve(2), ctypes.ErrInsufficientCapacity)
 
-	// Dropping the first order makes room for the third one...
-	require.NoError(t, inv.unreserve(scaffold.leaseIDs[0].OrderID()))
-	require.Eventually(t, func() bool { return reserve(2) == nil }, 2*time.Second, 10*time.Millisecond)
-
-	// ...but only for that one: the second order is still pending.
-	require.ErrorIs(t, reserve(3), ctypes.ErrInsufficientCapacity)
+	// Dropping an order makes room for the next one right away, and only for
+	// that one: the second order stays pending. Repeated because the run loop
+	// picks among ready channels at random.
+	held, next := 0, 2
+	for range 100 {
+		require.NoError(t, inv.unreserve(scaffold.leaseIDs[held].OrderID()))
+		require.NoError(t, reserve(next))
+		require.ErrorIs(t, reserve(3), ctypes.ErrInsufficientCapacity)
+		held, next = next, held
+	}
 }
 
 // placementRequirements must survive the resources-to-commit copy for every
