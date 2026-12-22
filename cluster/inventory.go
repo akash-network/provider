@@ -920,9 +920,9 @@ loop:
 				is.log.Info("removing reservation", "oid", res.OrderID())
 
 				state.reservations = append(state.reservations[:idx], state.reservations[idx+1:]...)
-				if state.heldNodes != nil {
-					refreshPending()
-				}
+				// Give the capacity back now. The next inventory snapshot can be
+				// hours away on a quiet cluster.
+				refreshPending()
 				// reclaim availableExternalPorts if unreserving allocated resources
 				if res.allocated {
 					is.availableExternalPorts += reservationCountEndpoints(res)

@@ -990,6 +990,66 @@ func TestInventory_OverReservations(t *testing.T) {
 	require.Equal(t, uint(1000-countOfRandomPortService), inv.availableExternalPorts) // nolint: gosec
 }
 
+// Orders that are reserved but never deployed (bid lost, price rejected, order
+// closed) must give their capacity back without waiting for the inventory
+// operator to publish another snapshot, and without freeing what other pending
+// orders still hold.
+func TestInventory_UnreservePendingReturnsCapacity(t *testing.T) {
+	scaffold := makeInventoryScaffold(t, 4)
+	defer scaffold.bus.Close()
+
+	subscriber, err := scaffold.bus.Subscribe()
+	require.NoError(t, err)
+	defer subscriber.Close()
+
+	// The node has room for two of these.
+	group := makeGroupForInventoryTest(true, false, false)
+	group.Services[0].Resources.CPU.Units = rtypes.NewResourceValue(2000)
+	group.Services[0].Resources.Memory.Quantity = rtypes.NewResourceValue(10 * unit.Gi)
+
+	config := Config{
+		InventoryResourcePollPeriod:     5 * time.Second,
+		InventoryResourceDebugFrequency: 1,
+		InventoryExternalPortQuantity:   1000,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx = context.WithValue(ctx, fromctx.CtxKeyPubSub, tpubsub.New(ctx, 1000))
+	ctx = context.WithValue(ctx, fromctx.CtxKeyKubeClientSet, kubernetes.Interface(kfake.NewClientset()))
+	ctx = context.WithValue(ctx, fromctx.CtxKeyAkashClientSet, aclient.Interface(afake.NewClientset()))
+	ctx = context.WithValue(ctx, cfromctx.CtxKeyClientInventory, cinventory.NewNull(ctx, "nodeA"))
+
+	inv, err := newInventoryService(
+		ctx,
+		config,
+		testutil.Logger(t),
+		subscriber,
+		scaffold.clusterClient,
+		waiter.NewNullWaiter(), // Do not need to wait in test
+		make([]ctypes.IDeployment, 0))
+	require.NoError(t, err)
+	defer func() {
+		cancel()
+		<-inv.lc.Done()
+	}()
+
+	reserve := func(i int) error {
+		_, err := inv.reserve(scaffold.leaseIDs[i].OrderID(), group)
+		return err
+	}
+
+	require.NoError(t, reserve(0))
+	require.NoError(t, reserve(1))
+	require.ErrorIs(t, reserve(2), ctypes.ErrInsufficientCapacity)
+
+	// Dropping the first order makes room for the third one...
+	require.NoError(t, inv.unreserve(scaffold.leaseIDs[0].OrderID()))
+	require.Eventually(t, func() bool { return reserve(2) == nil }, 2*time.Second, 10*time.Millisecond)
+
+	// ...but only for that one: the second order is still pending.
+	require.ErrorIs(t, reserve(3), ctypes.ErrInsufficientCapacity)
+}
+
 // placementRequirements must survive the resources-to-commit copy for every
 // concrete ResourceGroup shape the bid path produces — an empty extraction
 // silently disables the tenant's `capabilities/gpu-interconnect/fabric/...`
