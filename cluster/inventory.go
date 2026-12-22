@@ -837,6 +837,13 @@ func (is *inventoryService) run(ctx context.Context, reservationsArg []*reservat
 	}
 loop:
 	for {
+		// Apply a queued rebuild before taking a new reservation, which would
+		// otherwise be checked against the outdated inventory.
+		nextReserve := reservech
+		if len(invupch) > 0 {
+			nextReserve = nil
+		}
+
 		select {
 		case err := <-is.lc.ShutdownRequest():
 			is.log.Debug("received shutdown request", "err", err)
@@ -883,7 +890,7 @@ loop:
 			}
 		case <-t.C:
 			updateIPs()
-		case req := <-reservech:
+		case req := <-nextReserve:
 			is.handleRequest(req, state)
 		case req := <-is.lookupch:
 			// lookup registration
@@ -920,9 +927,9 @@ loop:
 				is.log.Info("removing reservation", "oid", res.OrderID())
 
 				state.reservations = append(state.reservations[:idx], state.reservations[idx+1:]...)
-				if state.heldNodes != nil {
-					refreshPending()
-				}
+				// Give the capacity back now. The next inventory snapshot can be
+				// hours away on a quiet cluster.
+				refreshPending()
 				// reclaim availableExternalPorts if unreserving allocated resources
 				if res.allocated {
 					is.availableExternalPorts += reservationCountEndpoints(res)
