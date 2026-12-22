@@ -2,6 +2,8 @@ package inventory
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -104,4 +106,49 @@ func TestRegistryLoaderTimesOutStalledRequest(t *testing.T) {
 
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+func TestRegistryLoaderQueriesHTTP2Registry(t *testing.T) {
+	received := make(chan struct{}, 16)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- struct{}{}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	// what the default transport looks like once anything in the process has used it
+	transport := http.DefaultTransport.(*http.Transport)
+	prev := transport.TLSClientConfig
+	transport.TLSClientConfig = &tls.Config{RootCAs: pool, NextProtos: []string{"h2", "http/1.1"}} // nolint: gosec
+	t.Cleanup(func() { transport.TLSClientConfig = prev })
+
+	ctx, cancel, rec := registryLoaderContext(t, srv.URL)
+
+	bus, err := fromctx.PubSubFromCtx(ctx)
+	require.NoError(t, err)
+	loaded := bus.Sub(topicGPUIDs)
+
+	done := make(chan error, 1)
+	go func() { done <- registryLoader(ctx) }()
+
+	select {
+	case <-loaded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("registry was never loaded")
+	}
+
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+
+	require.NotEmpty(t, received, "registry was never queried")
+
+	for _, e := range rec.Entries() {
+		require.NotEqual(t, "couldn't query inventory registry", e.Msg, "%v", e.KV["err"])
+	}
 }
