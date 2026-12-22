@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -368,14 +367,7 @@ func registryLoader(ctx context.Context) error {
 		return err
 	}
 
-	tlsDialer := &tls.Dialer{Config: http.DefaultTransport.(*http.Transport).TLSClientConfig}
-
-	cl := &http.Client{
-		Timeout: registryQueryTimeout,
-		Transport: &http.Transport{
-			DialTLSContext: tlsDialer.DialContext,
-		},
-	}
+	cl := &http.Client{Timeout: registryQueryTimeout}
 
 	get := func(url string) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
