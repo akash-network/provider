@@ -15,7 +15,9 @@ import (
 	"github.com/boz/go-lifecycle"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	sdktypes "github.com/cosmos/cosmos-sdk/types"
 	grpctypes "github.com/cosmos/cosmos-sdk/types/grpc"
@@ -980,24 +982,21 @@ func (allowAllHostnames) CanReserveHostnames([]string, sdktypes.Address) error {
 	return nil
 }
 
-// startFetchTestManager runs a manager with no manifest submitted, against scripted
-// deployment queries, so tests can call fetchData directly.
-func startFetchTestManager(
+// startFetchTestManagerWithQuery runs a manager with no manifest submitted against the
+// given deployment query client, for tests that need the reads themselves to misbehave.
+func startFetchTestManagerWithQuery(
 	t *testing.T,
 	cfg ServiceConfig,
-	reads []scriptedRead,
-) (*manager, *scriptedDeployments) {
+	deployments dvbeta.QueryClient,
+) *manager {
 	t.Helper()
 
-	fx := newVersionTestFixture(t)
-
 	provider := testutil.Provider(t)
-	deployments := &scriptedDeployments{fx: fx, reads: reads}
 	leases := activeLease{lease: mtypes.Lease{
 		ID: mtypes.LeaseID{
-			Owner:    fx.did.Owner,
-			DSeq:     fx.did.DSeq,
-			GSeq:     fx.groups[0].ID.GSeq,
+			Owner:    provider.Owner,
+			DSeq:     1,
+			GSeq:     1,
 			OSeq:     1,
 			Provider: provider.Owner,
 		},
@@ -1023,7 +1022,7 @@ func startFetchTestManager(
 		config:          cfg,
 	}
 
-	m := newManager(svc, fx.did)
+	m := newManager(svc, testutil.DeploymentID(t))
 
 	var once sync.Once
 	t.Cleanup(func() {
@@ -1033,22 +1032,41 @@ func startFetchTestManager(
 		})
 	})
 
+	return m
+}
+
+// startFetchTestManager runs a manager with no manifest submitted, against scripted
+// deployment queries, so tests can call fetchData directly.
+func startFetchTestManager(
+	t *testing.T,
+	cfg ServiceConfig,
+	reads []scriptedRead,
+) (*manager, *scriptedDeployments) {
+	t.Helper()
+
+	fx := newVersionTestFixture(t)
+	deployments := &scriptedDeployments{fx: fx, reads: reads}
+
+	m := startFetchTestManagerWithQuery(t, cfg, deployments)
+
 	return m, deployments
 }
 
-// TestFetchDataRetriesFailedChainReads checks that a chain read failing on an unavailable
-// RPC node is retried until it succeeds, and that the read's error surfaces only once the
-// retries are exhausted. Without retries configured the read runs once, as before.
+// TestFetchDataRetriesFailedChainReads checks that a chain read failing because the RPC
+// node is unavailable is retried until it succeeds, that a failure the node cannot
+// recover from surfaces immediately without a retry, and that the read's error surfaces
+// once the retries are exhausted. Without retries configured the read runs once, as
+// before.
 func TestFetchDataRetriesFailedChainReads(t *testing.T) {
 	fx := newVersionTestFixture(t)
-	errRPC := errors.New("rpc node unavailable")
+	errRPC := status.Error(codes.Unavailable, "rpc node unavailable")
 
 	tests := []struct {
 		name      string
 		reads     []scriptedRead
 		maxRetry  uint
 		wantCalls int32
-		wantErr   error
+		wantCode  codes.Code
 		wantHash  []byte
 	}{
 		{
@@ -1056,7 +1074,14 @@ func TestFetchDataRetriesFailedChainReads(t *testing.T) {
 			reads:     []scriptedRead{{err: errRPC}, {hash: fx.currentHash, height: 10}},
 			maxRetry:  0,
 			wantCalls: 1,
-			wantErr:   errRPC,
+			wantCode:  codes.Unavailable,
+		},
+		{
+			name:      "answers a permanent failure without a retry",
+			reads:     []scriptedRead{{err: status.Error(codes.NotFound, "no such deployment")}, {hash: fx.currentHash, height: 10}},
+			maxRetry:  3,
+			wantCalls: 1,
+			wantCode:  codes.NotFound,
 		},
 		{
 			name: "retries a failed read until the node answers",
@@ -1067,6 +1092,7 @@ func TestFetchDataRetriesFailedChainReads(t *testing.T) {
 			},
 			maxRetry:  3,
 			wantCalls: 3,
+			wantCode:  codes.OK,
 			wantHash:  fx.currentHash,
 		},
 		{
@@ -1077,7 +1103,7 @@ func TestFetchDataRetriesFailedChainReads(t *testing.T) {
 			},
 			maxRetry:  1,
 			wantCalls: 2,
-			wantErr:   errRPC,
+			wantCode:  codes.Unavailable,
 		},
 	}
 
@@ -1091,13 +1117,11 @@ func TestFetchDataRetriesFailedChainReads(t *testing.T) {
 
 			select {
 			case res := <-m.fetchData(context.Background()):
-				if tt.wantErr != nil {
-					require.ErrorIs(t, res.Error(), tt.wantErr)
-					break
+				require.Equal(t, tt.wantCode, status.Code(res.Error()))
+				if tt.wantHash != nil {
+					result := res.Value().(manifestManagerFetchDataResult)
+					require.Equal(t, tt.wantHash, result.deployment.Deployment.Hash)
 				}
-				require.NoError(t, res.Error())
-				result := res.Value().(manifestManagerFetchDataResult)
-				require.Equal(t, tt.wantHash, result.deployment.Deployment.Hash)
 			case <-time.After(10 * time.Second):
 				require.FailNow(t, "fetchData did not answer")
 			}
@@ -1105,4 +1129,90 @@ func TestFetchDataRetriesFailedChainReads(t *testing.T) {
 			require.Equal(t, tt.wantCalls, deployments.calls.Load())
 		})
 	}
+}
+
+// TestFetchDataStopsRetryingWhenCanceled checks that shutting the manager down while the
+// fetch is waiting to retry ends the fetch instead of logging another attempt.
+func TestFetchDataStopsRetryingWhenCanceled(t *testing.T) {
+	fx := newVersionTestFixture(t)
+	m, deployments := startFetchTestManager(t, ServiceConfig{
+		RPCQueryTimeout:     time.Minute,
+		RPCQueryMaxRetries:  3,
+		RPCQueryRetryPeriod: 30 * time.Second,
+	}, []scriptedRead{
+		{err: status.Error(codes.Unavailable, "rpc node unavailable")},
+		{hash: fx.currentHash, height: 10},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	resch := m.fetchData(ctx)
+	// the first read failed; the fetch is now waiting out the retry period
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case res := <-resch:
+		require.ErrorIs(t, res.Error(), context.Canceled)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "fetchData did not answer after cancel")
+	}
+	require.Equal(t, int32(1), deployments.calls.Load())
+}
+
+// TestFetchDataKeepsOneDeadlineAcrossRetries checks that the attempts share the query
+// timeout instead of each getting a fresh one: a hung node spends the deadline on the
+// first attempt and the fetch gives up rather than starting another one.
+func TestFetchDataKeepsOneDeadlineAcrossRetries(t *testing.T) {
+	hang := &hangingDeployments{}
+	m := startFetchTestManagerWithQuery(t, ServiceConfig{
+		RPCQueryTimeout:     50 * time.Millisecond,
+		RPCQueryMaxRetries:  3,
+		RPCQueryRetryPeriod: time.Millisecond,
+	}, hang)
+
+	select {
+	case res := <-m.fetchData(context.Background()):
+		require.ErrorIs(t, res.Error(), context.DeadlineExceeded)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "fetchData did not answer")
+	}
+	require.Equal(t, int32(1), hang.calls.Load())
+}
+
+// TestIsTransientRPCError checks which chain read failures are retried: the node being
+// unreachable or a read timing out, not an answer about the deployment itself.
+func TestIsTransientRPCError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "unavailable", err: status.Error(codes.Unavailable, "node down"), want: true},
+		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "read timed out"), want: true},
+		{name: "bare context deadline", err: context.DeadlineExceeded, want: true},
+		{name: "not found", err: status.Error(codes.NotFound, "no such deployment")},
+		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "bad request")},
+		{name: "internal", err: status.Error(codes.Internal, "boom")},
+		{name: "plain error", err: errors.New("could not locate group 1/2")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, isTransientRPCError(tt.err))
+		})
+	}
+}
+
+// hangingDeployments answers a deployment query only when its context expires, the way a
+// hung RPC node behaves.
+type hangingDeployments struct {
+	dvbeta.QueryClient
+
+	calls atomic.Int32
+}
+
+func (h *hangingDeployments) Deployment(ctx context.Context, _ *dvbeta.QueryDeploymentRequest, _ ...grpc.CallOption) (*dvbeta.QueryDeploymentResponse, error) {
+	h.calls.Add(1)
+	<-ctx.Done()
+	return nil, ctx.Err()
 }

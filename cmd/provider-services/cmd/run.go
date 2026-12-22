@@ -214,6 +214,16 @@ func validateWithdrawalPeriod(period, fundsCheckInterval time.Duration) error {
 	return nil
 }
 
+// validateRPCQueryRetry checks the --rpc-query-retry-period value: retries without a
+// pause between them hammer the node.
+func validateRPCQueryRetry(retries uint, period time.Duration) error {
+	if retries > 0 && period <= 0 {
+		return fmt.Errorf(`flag "%s" value must be > 0 when "%s" is > 0`, FlagRPCQueryRetryPeriod, FlagRPCQueryMaxRetries) // nolint: err113
+	}
+
+	return nil
+}
+
 // RunCmd launches the Akash Provider service
 func RunCmd() *cobra.Command {
 	cmd := &cobra.Command{
@@ -244,6 +254,10 @@ func RunCmd() *cobra.Command {
 
 			if viper.GetDuration(FlagMonitorRetryPeriod) < 4*time.Second {
 				return fmt.Errorf(`flag "%s" value must be > "%s"`, FlagMonitorRetryPeriod, 4*time.Second) // nolint: err113
+			}
+
+			if err := validateRPCQueryRetry(viper.GetUint(FlagRPCQueryMaxRetries), viper.GetDuration(FlagRPCQueryRetryPeriod)); err != nil {
+				return err
 			}
 
 			pconfigBackend := viper.GetString(FlagPersistentConfigBackend)
