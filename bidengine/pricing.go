@@ -164,12 +164,16 @@ func (fp scalePricing) CalculatePrice(_ context.Context, req Request) (sdk.DecCo
 			storageQuantity = storageQuantity.Mul(groupCount)
 
 			storageClass := sdl.StorageEphemeral
-			attr := storage.Attributes.Find(sdl.StorageAttributePersistent)
-			if isPersistent, _ := attr.AsBool(); isPersistent {
-				attr = storage.Attributes.Find(sdl.StorageAttributeClass)
-				if class, set := attr.AsString(); set {
+			class, classSet := storage.Attributes.Find(sdl.StorageAttributeClass).AsString()
+			if isPersistent, _ := storage.Attributes.Find(sdl.StorageAttributePersistent).AsBool(); isPersistent {
+				if classSet {
 					storageClass = class
 				}
+			} else if class == sdl.StorageClassRAM {
+				// a RAM volume is a memory-backed emptyDir taken out of node
+				// memory, so price it as memory
+				memoryTotal = memoryTotal.Add(storageQuantity)
+				continue
 			}
 
 			total, exists := storageTotal[storageClass]
