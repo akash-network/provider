@@ -59,8 +59,9 @@ func isCreateBid(msgs []sdk.Msg) bool {
 	return valid
 }
 
-// makeOrderWithBidBroadcast starts an order whose bid broadcast fails as given,
-// with no confirmation timeout longer than timeout.
+// makeOrderWithBidBroadcast starts an order whose bid broadcast fails as given.
+// The broadcast returns only once the test has received it from the scaffold's
+// broadcasts, so set the expected bid queries before that.
 func makeOrderWithBidBroadcast(t *testing.T, res bidBroadcast, timeout time.Duration, cfg *Config) (*order, orderTestScaffold) {
 	prevTimeout, prevInterval := bidConfirmTimeout, bidConfirmInterval
 	bidConfirmTimeout, bidConfirmInterval = timeout, 10*time.Millisecond
@@ -69,7 +70,14 @@ func makeOrderWithBidBroadcast(t *testing.T, res bidBroadcast, timeout time.Dura
 	order, scaffold, _ := makeOrderForTest(t, false, mvbeta.BidStateInvalid, nil, cfg, testBidCreatedAt)
 
 	t.Cleanup(func() {
-		order.lc.Shutdown(nil)
+		order.lc.ShutdownAsync(nil)
+		for done := false; !done; {
+			select {
+			case <-scaffold.broadcasts:
+			case <-order.lc.Done():
+				done = true
+			}
+		}
 		bidConfirmTimeout, bidConfirmInterval = prevTimeout, prevInterval
 		testBidBroadcast = nil
 	})
@@ -232,15 +240,37 @@ func Test_FailedBidReleasesReservation(t *testing.T) {
 	}
 }
 
-func Test_StopsConfirmingBidOnShutdown(t *testing.T) {
-	order, scaffold := makeOrderWithBidBroadcast(t, lostResponse, time.Minute, nil)
-	scaffold.onBidQuery(nil, errTestBidNotFound)
+// Whether the bid is on chain is still unknown at these exits, so it is closed.
+func Test_ClosesUnconfirmedBidOnExit(t *testing.T) {
+	for name, exit := range map[string]func(*testing.T, *order, *orderTestScaffold){
+		"shutdown": func(_ *testing.T, order *order, _ *orderTestScaffold) {
+			order.lc.ShutdownAsync(nil)
+		},
+		"lease lost": func(t *testing.T, _ *order, scaffold *orderTestScaffold) {
+			lost := mtypes.MakeLeaseID(mtypes.MakeBidID(scaffold.orderID, testutil.AccAddress(t)))
+			require.NoError(t, scaffold.testBus.Publish(&mtypes.EventLeaseCreated{ID: lost, Price: testutil.AkashDecCoin(t, 1)}))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			order, scaffold := makeOrderWithBidBroadcast(t, lostResponse, time.Minute, nil)
+			queried := make(chan struct{}, 1)
+			scaffold.onBidQuery(nil, errTestBidNotFound).Run(func(mock.Arguments) {
+				select {
+				case queried <- struct{}{}:
+				default:
+				}
+			})
 
-	testutil.ChannelWaitForValue(t, scaffold.broadcasts)
-	order.lc.ShutdownAsync(nil)
-	testutil.ChannelWaitForClose(t, order.lc.Done())
+			testutil.ChannelWaitForValue(t, scaffold.broadcasts)
+			testutil.ChannelWaitForValue(t, queried)
+			exit(t, order, &scaffold)
 
-	scaffold.cluster.AssertCalled(t, "Unreserve", scaffold.orderID)
+			requireMsgType[*mvbeta.MsgCloseBid](t, testutil.ChannelWaitForValue(t, scaffold.broadcasts))
+			testutil.ChannelWaitForClose(t, order.lc.Done())
+
+			scaffold.cluster.AssertCalled(t, "Unreserve", scaffold.orderID)
+		})
+	}
 }
 
 func Test_BidRejected(t *testing.T) {

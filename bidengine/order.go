@@ -538,6 +538,9 @@ loop:
 				// reservation until the chain tells whether the bid is there.
 				o.log.Error("bid failed, checking for it on chain", "err", err)
 
+				// Until then it counts as placed, so that an exit in the meantime closes it.
+				bidPlaced = true
+
 				timeout := bidConfirmTimeout
 				if bidRejected(result) {
 					timeout = 0
@@ -561,6 +564,7 @@ loop:
 			if err := result.Error(); err != nil {
 				bidCounter.WithLabelValues(metricsutils.OpenLabel, metricsutils.FailLabel).Inc()
 				o.log.Info("bid not placed", "err", err)
+				bidPlaced = false
 				break loop
 			}
 
@@ -570,12 +574,12 @@ loop:
 			state := bid.GetState()
 			if state != mvbeta.BidOpen && state != mvbeta.BidActive {
 				o.log.Info("bid no longer open", "bid", o.bidID(), "bid_state", state)
+				bidPlaced = false
 				break loop
 			}
 
 			// An active bid has won the lease: its event is still on the way here.
 			o.log.Info("bid found on chain", "bid", o.bidID(), "bid_state", state)
-			bidPlaced = true
 
 			bidTimeout = o.getBidTimeout()
 		case <-bidTimeout:
