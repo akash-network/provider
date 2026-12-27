@@ -11,10 +11,12 @@ import (
 	"github.com/boz/go-lifecycle"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"google.golang.org/grpc/status"
 
 	"cosmossdk.io/log"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 
 	atypes "pkg.akt.dev/go/node/audit/v1"
 	aclient "pkg.akt.dev/go/node/client/v1beta3"
@@ -152,6 +154,14 @@ const orderCheckAttempts = 3
 
 var orderCheckRetryDelay = 2 * time.Second
 
+var (
+	// bidConfirmTimeout is how long a bid whose broadcast result is unknown may
+	// take to show up on chain.
+	bidConfirmTimeout = 2 * time.Minute
+	// bidConfirmInterval is the time between two checks for such a bid.
+	bidConfirmInterval = 5 * time.Second
+)
+
 func (o *order) bidTimeoutEnabled() bool {
 	return o.cfg.BidTimeout > time.Duration(0)
 }
@@ -167,6 +177,44 @@ func (o *order) getBidTimeout() <-chan time.Time {
 // bidID returns the ID of this provider's bid on the order.
 func (o *order) bidID() mtypes.BidID {
 	return mtypes.MakeBidID(o.orderID, o.session.Provider().Address())
+}
+
+// bidRejected reports whether a failed broadcast got an answer that rules this
+// transaction out: a failed transaction result, or a failed gas simulation, the
+// only step that returns a gRPC status. Any other error can hide a bid that was
+// placed, and so can a transaction the node already holds in its mempool.
+func bidRejected(result runner.Result) bool {
+	if resp, valid := result.Value().(*sdk.TxResponse); valid && resp != nil && resp.Code != 0 {
+		return resp.Codespace != sdkerrors.ErrTxInMempoolCache.Codespace() ||
+			resp.Code != sdkerrors.ErrTxInMempoolCache.ABCICode()
+	}
+
+	_, valid := status.FromError(result.Error())
+	return valid
+}
+
+// confirmBid looks for this provider's bid on the chain. It fails only once the
+// chain answers that there is no bid and timeout has passed, or if ctx ends: a
+// query that fails says nothing about the bid, so it is always repeated.
+func (o *order) confirmBid(ctx context.Context, timeout time.Duration) (*mvbeta.QueryBidResponse, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		expired := !time.Now().Before(deadline)
+
+		bid, err := o.session.Client().Query().Market().Bid(ctx, &mvbeta.QueryBidRequest{ID: o.bidID()})
+		if err == nil {
+			return bid, nil
+		}
+		if expired && matchBidNotFound.MatchString(err.Error()) {
+			return nil, err
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(bidConfirmInterval):
+		}
+	}
 }
 
 func (o *order) isStaleBid(bid mvbeta.Bid) bool {
@@ -197,6 +245,8 @@ func (o *order) run(checkForExistingBid bool) {
 		clusterch <-chan runner.Result
 		// Channel for receiving bid creation transaction result.
 		bidch <-chan runner.Result
+		// Channel for receiving the on-chain bid after its broadcast failed.
+		confirmch <-chan runner.Result
 		// Channel for receiving bid price calculation result.
 		pricech <-chan runner.Result
 		// Channel for receiving existing bid query result.
@@ -483,9 +533,22 @@ loop:
 		case result := <-bidch:
 			bidch = nil
 			if err := result.Error(); err != nil {
-				bidCounter.WithLabelValues(metricsutils.OpenLabel, metricsutils.FailLabel).Inc()
-				o.log.Error("bid failed", "err", err)
-				break loop
+				// The bid can be on chain even though its broadcast failed, for example
+				// when the response was lost. Tenants can lease it then, so keep the
+				// reservation until the chain tells whether the bid is there.
+				o.log.Error("bid failed, checking for it on chain", "err", err)
+
+				// Until then it counts as placed, so that an exit in the meantime closes it.
+				bidPlaced = true
+
+				timeout := bidConfirmTimeout
+				if bidRejected(result) {
+					timeout = 0
+				}
+				confirmch = runner.Do(func() runner.Result {
+					return runner.NewResult(o.confirmBid(ctx, timeout))
+				})
+				break
 			}
 
 			o.log.Info("bid complete")
@@ -493,6 +556,30 @@ loop:
 
 			// Fulfillment placed.
 			bidPlaced = true
+
+			bidTimeout = o.getBidTimeout()
+
+		case result := <-confirmch:
+			confirmch = nil
+			if err := result.Error(); err != nil {
+				bidCounter.WithLabelValues(metricsutils.OpenLabel, metricsutils.FailLabel).Inc()
+				o.log.Info("bid not placed", "err", err)
+				bidPlaced = false
+				break loop
+			}
+
+			bidCounter.WithLabelValues(metricsutils.OpenLabel, metricsutils.SuccessLabel).Inc()
+
+			bid := result.Value().(*mvbeta.QueryBidResponse).GetBid()
+			state := bid.GetState()
+			if state != mvbeta.BidOpen && state != mvbeta.BidActive {
+				o.log.Info("bid no longer open", "bid", o.bidID(), "bid_state", state)
+				bidPlaced = false
+				break loop
+			}
+
+			// An active bid has won the lease: its event is still on the way here.
+			o.log.Info("bid found on chain", "bid", o.bidID(), "bid_state", state)
 
 			bidTimeout = o.getBidTimeout()
 		case <-bidTimeout:
@@ -555,6 +642,9 @@ loop:
 	}
 	if bidch != nil {
 		<-bidch
+	}
+	if confirmch != nil {
+		<-confirmch
 	}
 	if pricech != nil {
 		<-pricech
