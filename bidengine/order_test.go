@@ -125,6 +125,11 @@ func makeMocks(s *orderTestScaffold) {
 	txMocks := &clientmocks.TxClient{}
 	s.broadcasts = make(chan []sdk.Msg, 1)
 
+	if testBidBroadcast != nil {
+		txMocks.On("BroadcastMsgs", mock.Anything, mock.MatchedBy(isCreateBid), mock.Anything).Run(func(args mock.Arguments) {
+			s.broadcasts <- args.Get(1).([]sdk.Msg)
+		}).Return(testBidBroadcast.resp, testBidBroadcast.err)
+	}
 	txMocks.On("BroadcastMsgs", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		s.broadcasts <- args.Get(1).([]sdk.Msg)
 	}).Return(&sdk.Result{}, nil)
