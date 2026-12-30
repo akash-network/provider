@@ -13,6 +13,21 @@ import (
 	"github.com/akash-network/provider/utils/httperror"
 )
 
+func TestPrepareAuthMiddlewareRejectsMultipleAuthorizationHeaders(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://provider.test/", nil)
+	req.Header.Add("Authorization", "Bearer first")
+	req.Header.Add("Authorization", "Bearer second")
+	w := httptest.NewRecorder()
+	handler := prepareAuthMiddleware(logtest.New())(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("handler called")
+	}))
+
+	handler.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), "invalid authorization header")
+}
+
 func TestAuthErrorResponseLogsUnknownError(t *testing.T) {
 	rec := logtest.New()
 	err := errors.New("backend exploded")
