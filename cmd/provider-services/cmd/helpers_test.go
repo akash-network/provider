@@ -173,3 +173,31 @@ func TestValidateWithdrawalPeriod(t *testing.T) {
 		})
 	}
 }
+
+// Retries without a pause between them hammer the node; the period is only
+// checked when retries are enabled, since 0 retries means 0 is fine.
+func TestValidateRPCQueryRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retries uint
+		period  time.Duration
+		wantErr string
+	}{
+		{name: "retries disabled", retries: 0, period: 0},
+		{name: "default", retries: 3, period: time.Second},
+		{name: "fast retries", retries: 3, period: time.Nanosecond},
+		{name: "no pause", retries: 3, period: 0, wantErr: `must be > 0 when "rpc-query-max-retries" is > 0`},
+		{name: "negative period", retries: 1, period: -time.Second, wantErr: `must be > 0 when "rpc-query-max-retries" is > 0`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateRPCQueryRetry(tc.retries, tc.period)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, FlagRPCQueryRetryPeriod)
+			require.ErrorContains(t, err, FlagRPCQueryMaxRetries)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

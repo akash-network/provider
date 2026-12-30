@@ -225,8 +225,18 @@ func addRunFlags(cmd *cobra.Command) error {
 		return err
 	}
 
-	cmd.Flags().Duration(FlagRPCQueryTimeout, time.Minute, "timeout for requests made to the RPC node")
+	cmd.Flags().Duration(FlagRPCQueryTimeout, time.Minute, "deadline for the manifest manager's chain read, shared by its retries")
 	if err := viper.BindPFlag(FlagRPCQueryTimeout, cmd.Flags().Lookup(FlagRPCQueryTimeout)); err != nil {
+		return err
+	}
+
+	cmd.Flags().Uint(FlagRPCQueryMaxRetries, 3, "number of times the manifest manager's chain read is retried after a transient failure. 0 disables retries")
+	if err := viper.BindPFlag(FlagRPCQueryMaxRetries, cmd.Flags().Lookup(FlagRPCQueryMaxRetries)); err != nil {
+		return err
+	}
+
+	cmd.Flags().Duration(FlagRPCQueryRetryPeriod, time.Second, "wait between retries of the manifest manager's chain read")
+	if err := viper.BindPFlag(FlagRPCQueryRetryPeriod, cmd.Flags().Lookup(FlagRPCQueryRetryPeriod)); err != nil {
 		return err
 	}
 

@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	"cosmossdk.io/log"
 	grpctypes "github.com/cosmos/cosmos-sdk/types/grpc"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	maniv2beta2 "pkg.akt.dev/go/manifest/v2beta3"
 	dtypes "pkg.akt.dev/go/node/deployment/v1"
 	dvbeta "pkg.akt.dev/go/node/deployment/v1beta4"
@@ -259,10 +263,65 @@ func (m *manager) maybeRereadData(ctx context.Context) <-chan runner.Result {
 	return m.fetchData(ctx)
 }
 
+// isTransientRPCError reports whether a failed chain read is worth retrying: the
+// node was unreachable or the read ran out of time. Anything else, a manifest for
+// a deployment that does not exist for example, fails again the same way, so it
+// surfaces to the waiting requests immediately.
+//
+// Reads that do not go over gRPC (no gRPC address configured, the default) report a
+// refused or dropped connection as a plain transport error with no gRPC status; the
+// network error check below catches those. A gRPC answer carries a status and never
+// wraps a network error, so its Unknown stays non-transient.
+func isTransientRPCError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
 func (m *manager) fetchData(ctx context.Context) <-chan runner.Result {
 	return runner.Do(func() runner.Result {
-		// TODO: retry
-		return runner.NewResult(m.doFetchData(ctx))
+		// One deadline across the attempts: a later attempt only answers requests
+		// that may already be gone, so the fetch never runs longer than the query
+		// timeout however many retries are configured.
+		fetchctx, cancel := context.WithTimeout(ctx, m.config.RPCQueryTimeout)
+		defer cancel()
+
+		var (
+			result manifestManagerFetchDataResult
+			err    error
+		)
+		for attempt := uint(0); ; attempt++ {
+			result, err = m.doFetchData(fetchctx)
+			if err == nil || fetchctx.Err() != nil {
+				return runner.NewResult(result, err)
+			}
+			if attempt >= m.config.RPCQueryMaxRetries || !isTransientRPCError(err) {
+				return runner.NewResult(result, err)
+			}
+			m.log.Warn("fetching deployment data failed, retrying",
+				"attempt", attempt+1, "err", err)
+			select {
+			case <-fetchctx.Done():
+				return runner.NewResult(manifestManagerFetchDataResult{}, fetchctx.Err())
+			case <-time.After(m.config.RPCQueryRetryPeriod):
+				// the timer and the deadline can fire together, and the select may
+				// pick the timer; the next attempt must not start on an expired
+				// context
+				if fetchctx.Err() != nil {
+					return runner.NewResult(manifestManagerFetchDataResult{}, fetchctx.Err())
+				}
+			}
+		}
 	})
 }
 
@@ -327,17 +386,16 @@ func readHeight(header metadata.MD) int64 {
 	return height
 }
 
+// doFetchData reads the deployment and its leases from the chain. The context it
+// takes carries the fetch's whole deadline, retries included.
 func (m *manager) doFetchData(ctx context.Context) (manifestManagerFetchDataResult, error) {
-	subctx, cancel := context.WithTimeout(ctx, m.config.RPCQueryTimeout)
-	defer cancel()
-
 	var header metadata.MD
-	deploymentResponse, err := m.session.Client().Query().Deployment().Deployment(subctx,
+	deploymentResponse, err := m.session.Client().Query().Deployment().Deployment(ctx,
 		&dvbeta.QueryDeploymentRequest{ID: m.daddr}, grpc.Header(&header))
 	if err != nil {
 		return manifestManagerFetchDataResult{}, err
 	}
-	leasesResponse, err := m.session.Client().Query().Market().Leases(subctx, &mvbeta.QueryLeasesRequest{
+	leasesResponse, err := m.session.Client().Query().Market().Leases(ctx, &mvbeta.QueryLeasesRequest{
 		Filters: mtypes.LeaseFilters{
 			Owner:    m.daddr.Owner,
 			DSeq:     m.daddr.DSeq,

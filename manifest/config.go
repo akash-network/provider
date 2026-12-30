@@ -9,5 +9,10 @@ type ServiceConfig struct {
 	ManifestTimeout                   time.Duration
 	BroadcastTimeout                  time.Duration
 	RPCQueryTimeout                   time.Duration
-	CachedResultMaxAge                time.Duration
+	// RPCQueryMaxRetries is how many times a failed chain read is retried before its
+	// error reaches the requests waiting for it. 0 disables retries.
+	RPCQueryMaxRetries uint
+	// RPCQueryRetryPeriod is the wait between chain read retries.
+	RPCQueryRetryPeriod time.Duration
+	CachedResultMaxAge  time.Duration
 }
