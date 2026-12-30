@@ -19,3 +19,10 @@ const (
 type AccountQuerier interface {
 	GetAccountPublicKey(context.Context, sdk.Address) (cryptotypes.PubKey, error)
 }
+
+// ProviderSigner signs inventory payloads and broadcasts messages for the provider.
+type ProviderSigner interface {
+	Address() sdk.AccAddress
+	Sign(context.Context, []byte) ([]byte, error)
+	Broadcast(context.Context, ...sdk.Msg) (*sdk.TxResponse, error)
+}
