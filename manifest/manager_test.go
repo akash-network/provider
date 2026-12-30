@@ -5,7 +5,11 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -1084,6 +1088,14 @@ func TestFetchDataRetriesFailedChainReads(t *testing.T) {
 			wantCode:  codes.NotFound,
 		},
 		{
+			name:      "retries a transport failure on the rpc endpoint",
+			reads:     []scriptedRead{{err: refusedConnection()}, {hash: fx.currentHash, height: 10}},
+			maxRetry:  3,
+			wantCalls: 2,
+			wantCode:  codes.OK,
+			wantHash:  fx.currentHash,
+		},
+		{
 			name: "retries a failed read until the node answers",
 			reads: []scriptedRead{
 				{err: errRPC},
@@ -1190,6 +1202,18 @@ func TestIsTransientRPCError(t *testing.T) {
 		{name: "unavailable", err: status.Error(codes.Unavailable, "node down"), want: true},
 		{name: "deadline exceeded", err: status.Error(codes.DeadlineExceeded, "read timed out"), want: true},
 		{name: "bare context deadline", err: context.DeadlineExceeded, want: true},
+		{
+			name: "connection refused on the rpc endpoint",
+			err: &url.Error{
+				Op:  "Post",
+				URL: "http://node:26657",
+				Err: &net.OpError{Op: "dial", Err: errors.New("connect: connection refused")},
+			},
+			want: true,
+		},
+		{name: "dropped connection", err: &net.OpError{Op: "read", Err: errors.New("connection reset by peer")}, want: true},
+		{name: "unexpected eof", err: fmt.Errorf("Post \"http://node:26657\": %w", io.ErrUnexpectedEOF), want: true},
+		{name: "grpc answer with unknown status", err: status.Error(codes.Unknown, "unknown chain answer")},
 		{name: "not found", err: status.Error(codes.NotFound, "no such deployment")},
 		{name: "invalid argument", err: status.Error(codes.InvalidArgument, "bad request")},
 		{name: "internal", err: status.Error(codes.Internal, "boom")},
@@ -1200,6 +1224,16 @@ func TestIsTransientRPCError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, isTransientRPCError(tt.err))
 		})
+	}
+}
+
+// refusedConnection is what the rpc endpoint answers with when the node is down: a plain
+// transport error without a gRPC status.
+func refusedConnection() error {
+	return &url.Error{
+		Op:  "Post",
+		URL: "http://node:26657",
+		Err: &net.OpError{Op: "dial", Err: errors.New("connect: connection refused")},
 	}
 }
 

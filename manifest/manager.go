@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"time"
 
@@ -265,6 +267,11 @@ func (m *manager) maybeRereadData(ctx context.Context) <-chan runner.Result {
 // node was unreachable or the read ran out of time. Anything else, a manifest for
 // a deployment that does not exist for example, fails again the same way, so it
 // surfaces to the waiting requests immediately.
+//
+// Reads that do not go over gRPC (no gRPC address configured, the default) report a
+// refused or dropped connection as a plain transport error with no gRPC status; the
+// network error check below catches those. A gRPC answer carries a status and never
+// wraps a network error, so its Unknown stays non-transient.
 func isTransientRPCError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
@@ -272,9 +279,13 @@ func isTransientRPCError(err error) bool {
 	switch status.Code(err) {
 	case codes.Unavailable, codes.DeadlineExceeded:
 		return true
-	default:
-		return false
 	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
 
 func (m *manager) fetchData(ctx context.Context) <-chan runner.Result {
