@@ -308,13 +308,11 @@ func configWatcher(ctx context.Context, file string) error {
 		return err
 	}
 
-	config, err := loadConfig(file, false)
-	if err != nil {
-		return err
-	}
-
 	var watcher *fsnotify.Watcher
+	var fileWatch *configFileWatch
 	var evtch chan fsnotify.Event
+	var errch chan error
+	var refreshch <-chan time.Time
 
 	if strings.HasSuffix(file, "yaml") {
 		watcher, err = fsnotify.NewWatcher()
@@ -330,13 +328,30 @@ func configWatcher(ctx context.Context, file string) error {
 	}()
 
 	if watcher != nil {
-		if err = watcher.Add(file); err != nil {
+		fileWatch, err = newConfigFileWatch(watcher, file, func(err error) {
+			log.Error("configuration target directory watch unavailable", "err", err)
+		})
+		if err != nil {
 			return err
 		}
 
+		// Some filesystem backends cannot report a symlink replacement
+		// when the old target remains unchanged. Reconcile file identity
+		// periodically as a fallback; this does not reload unchanged files.
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		refreshch = ticker.C
+
 		evtch = watcher.Events
+		errch = watcher.Errors
 	}
 
+	// Read the initial snapshot after installing watches so a concurrent
+	// ordinary save cannot be missed between the first read and watch setup.
+	config, err := loadConfig(file, false)
+	if err != nil {
+		return err
+	}
 	bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
 
 	log.Info("started")
@@ -345,12 +360,32 @@ func configWatcher(ctx context.Context, file string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case evt := <-evtch:
-			if evt.Has(fsnotify.Create) || evt.Has(fsnotify.Write) {
-				config, _ = loadConfig(evt.Name, true)
-			} else if evt.Has(fsnotify.Remove) {
-				config, _ = loadConfig("", true)
+		case err, ok := <-errch:
+			if !ok {
+				errch = nil
+				continue
 			}
+			log.Error("configuration watcher error", "err", err)
+		case evt, ok := <-evtch:
+			if !ok {
+				return nil
+			}
+			if !fileWatch.matches(evt) {
+				continue
+			}
+			if evt.Has(fsnotify.Create) || evt.Has(fsnotify.Write) || evt.Has(fsnotify.Remove) || evt.Has(fsnotify.Rename) {
+				if _, err := fileWatch.refresh(); err != nil {
+					log.Error("configuration watcher refresh error", "err", err)
+				}
+				config, _ = loadConfig(file, true)
+				bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
+			}
+		case <-refreshch:
+			changed, err := fileWatch.refresh()
+			if err != nil || !changed {
+				continue
+			}
+			config, _ = loadConfig(file, true)
 			bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
 		}
 	}
