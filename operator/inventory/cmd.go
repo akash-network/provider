@@ -11,8 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -311,8 +309,10 @@ func configWatcher(ctx context.Context, file string) error {
 	}
 
 	var watcher *fsnotify.Watcher
+	var fileWatch *configFileWatch
 	var evtch chan fsnotify.Event
 	var errch chan error
+	var refreshch <-chan time.Time
 
 	if strings.HasSuffix(file, "yaml") {
 		watcher, err = fsnotify.NewWatcher()
@@ -328,20 +328,17 @@ func configWatcher(ctx context.Context, file string) error {
 	}()
 
 	if watcher != nil {
-		// Directory watches survive atomic file replacement. Keep a
-		// direct watch for symbolic links whose targets may be elsewhere.
-		if err = watcher.Add(filepath.Dir(file)); err != nil {
-			return err
-		}
-		info, err := os.Lstat(file)
+		fileWatch, err = newConfigFileWatch(watcher, file)
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			if err = watcher.Add(file); err != nil {
-				return err
-			}
-		}
+
+		// Some filesystem backends cannot report a symlink replacement
+		// when the old target remains unchanged. Reconcile file identity
+		// periodically as a fallback; this does not reload unchanged files.
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		refreshch = ticker.C
 
 		evtch = watcher.Events
 		errch = watcher.Errors
@@ -371,16 +368,23 @@ func configWatcher(ctx context.Context, file string) error {
 			if !ok {
 				return nil
 			}
-			// Mounted ConfigMaps switch the ..data symlink instead of
-			// replacing the public configuration symlink itself.
-			name := filepath.Clean(evt.Name)
-			if name != filepath.Clean(file) && name != filepath.Join(filepath.Dir(file), "..data") {
+			if !fileWatch.matches(evt) {
 				continue
 			}
 			if evt.Has(fsnotify.Create) || evt.Has(fsnotify.Write) || evt.Has(fsnotify.Remove) || evt.Has(fsnotify.Rename) {
+				if _, err := fileWatch.refresh(); err != nil {
+					log.Error("configuration watcher refresh error", "err", err)
+				}
 				config, _ = loadConfig(file, true)
 				bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
 			}
+		case <-refreshch:
+			changed, err := fileWatch.refresh()
+			if err != nil || !changed {
+				continue
+			}
+			config, _ = loadConfig(file, true)
+			bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
 		}
 	}
 }
