@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -308,13 +310,9 @@ func configWatcher(ctx context.Context, file string) error {
 		return err
 	}
 
-	config, err := loadConfig(file, false)
-	if err != nil {
-		return err
-	}
-
 	var watcher *fsnotify.Watcher
 	var evtch chan fsnotify.Event
+	var errch chan error
 
 	if strings.HasSuffix(file, "yaml") {
 		watcher, err = fsnotify.NewWatcher()
@@ -330,13 +328,31 @@ func configWatcher(ctx context.Context, file string) error {
 	}()
 
 	if watcher != nil {
-		if err = watcher.Add(file); err != nil {
+		// Directory watches survive atomic file replacement. Keep a
+		// direct watch for symbolic links whose targets may be elsewhere.
+		if err = watcher.Add(filepath.Dir(file)); err != nil {
 			return err
+		}
+		info, err := os.Lstat(file)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if err = watcher.Add(file); err != nil {
+				return err
+			}
 		}
 
 		evtch = watcher.Events
+		errch = watcher.Errors
 	}
 
+	// Read the initial snapshot after installing watches so a concurrent
+	// ordinary save cannot be missed between the first read and watch setup.
+	config, err := loadConfig(file, false)
+	if err != nil {
+		return err
+	}
 	bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
 
 	log.Info("started")
@@ -345,13 +361,26 @@ func configWatcher(ctx context.Context, file string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case evt := <-evtch:
-			if evt.Has(fsnotify.Create) || evt.Has(fsnotify.Write) {
-				config, _ = loadConfig(evt.Name, true)
-			} else if evt.Has(fsnotify.Remove) {
-				config, _ = loadConfig("", true)
+		case err, ok := <-errch:
+			if !ok {
+				errch = nil
+				continue
 			}
-			bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
+			log.Error("configuration watcher error", "err", err)
+		case evt, ok := <-evtch:
+			if !ok {
+				return nil
+			}
+			// Mounted ConfigMaps switch the ..data symlink instead of
+			// replacing the public configuration symlink itself.
+			name := filepath.Clean(evt.Name)
+			if name != filepath.Clean(file) && name != filepath.Join(filepath.Dir(file), "..data") {
+				continue
+			}
+			if evt.Has(fsnotify.Create) || evt.Has(fsnotify.Write) || evt.Has(fsnotify.Remove) || evt.Has(fsnotify.Rename) {
+				config, _ = loadConfig(file, true)
+				bus.Pub(config, []string{topicInventoryConfig}, pubsub.WithRetain())
+			}
 		}
 	}
 }
