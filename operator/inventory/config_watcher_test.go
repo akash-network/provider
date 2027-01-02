@@ -179,7 +179,7 @@ func TestConfigFileWatchReconcilesTargets(t *testing.T) {
 		require.NoError(t, os.Symlink(target, next))
 		require.NoError(t, os.Rename(next, file))
 		if fileWatch == nil {
-			fileWatch, err = newConfigFileWatch(watcher, file)
+			fileWatch, err = newConfigFileWatch(watcher, file, nil)
 			require.NoError(t, err)
 		} else {
 			changed, err := fileWatch.refresh()

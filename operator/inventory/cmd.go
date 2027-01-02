@@ -328,7 +328,9 @@ func configWatcher(ctx context.Context, file string) error {
 	}()
 
 	if watcher != nil {
-		fileWatch, err = newConfigFileWatch(watcher, file)
+		fileWatch, err = newConfigFileWatch(watcher, file, func(err error) {
+			log.Error("configuration target directory watch unavailable", "err", err)
+		})
 		if err != nil {
 			return err
 		}
